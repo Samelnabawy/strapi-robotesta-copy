@@ -43,8 +43,8 @@ export const routes = {
     },
     {
       method: 'POST',
-      path: '/unstable/stream',
-      handler: 'admin-upload.unstable_uploadFilesStream',
+      path: '/unstable/upload-file',
+      handler: 'admin-upload.unstable_uploadFile',
       config: {
         policies: ['admin::isAuthenticatedAdmin'],
       },
@@ -271,6 +271,22 @@ export const routes = {
       handler: 'admin-file.getLatestAIMetadataJob',
       config: {
         policies: ['admin::isAuthenticatedAdmin'],
+      },
+    },
+    {
+      method: 'POST',
+      path: '/unstable/generate-ai-metadata',
+      handler: 'admin-file.unstable_generateAIMetadata',
+      config: {
+        policies: [
+          'admin::isAuthenticatedAdmin',
+          {
+            name: 'admin::hasPermissions',
+            config: {
+              actions: ['plugin::upload.assets.update'],
+            },
+          },
+        ],
       },
     },
   ],

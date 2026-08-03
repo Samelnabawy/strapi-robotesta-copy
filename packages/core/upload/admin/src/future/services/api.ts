@@ -4,27 +4,39 @@ import { adminApi } from '@strapi/admin/strapi-admin';
 import {
   openUploadProgress,
   setFileUploading,
+  setFileProgress,
   setFileComplete,
   setFileError,
-  updateProgress,
+  setFileMetadataGenerating,
+  setFileMetadataResult,
   setUploadFailed,
   retryCancelledFiles,
 } from '../store/uploadProgress';
+import { createRafBatcher } from '../utils/createRafBatcher';
 import { getFilenameFromUrl } from '../utils/files';
+
+import { uploadFileViaXHR, UploadAbortedError } from './uploadFileViaXHR';
 
 import type {
   CreateFilesStream,
   CreateFilesStreamEvents,
+  File as UploadedFile,
+  UnstableGenerateAIMetadata,
+  UploadFileInfo,
 } from '../../../../shared/contracts/files';
+import type { FileMetadataResultStatus } from '../store/uploadProgress';
 
 interface UploadFilesArgs {
   formData: FormData;
   totalFiles: number;
+  /** Whether AI metadata generation is enabled (EE AI available + `settings.aiMetadata`). */
+  generateAiMetadata: boolean;
 }
 
 interface UploadFromUrlsArgs {
   urls: string[];
   folderId: number | null;
+  generateAiMetadata: boolean;
 }
 
 interface RootState {
@@ -43,53 +55,58 @@ interface RootState {
 }
 
 /**
- * Stores original File objects for retry functionality.
- *
- * Similar to abortControllers, File objects cannot be stored in Redux state
- * (they are not serializable). This Map allows us to retry cancelled uploads
- * by retrieving the original files using the uploadId.
+ * A single file plus the `fileInfo` it was queued with.
+ * Retained in {@link uploadRegistry} so cancelled files can be retried without
+ * the user re-selecting them. `File`/`AbortController` are non-serializable, so
+ * they live here rather than in Redux.
  */
-const uploadedFiles = new Map<number, File[]>();
+interface UploadEntry {
+  file: File;
+  fileInfo: UploadFileInfo;
+}
 
 /**
- * Registers files for a specific upload to enable retry.
+ * Everything a batch needs to be replayed on retry: the original entries plus the
+ * AI-metadata flag it was started with. The flag lives here rather than in Redux
+ * because `retryCancelledFiles` takes no args and the page that owns the
+ * `useAIAvailability` value is not involved in the retry.
  */
-const registerUploadedFiles = (uploadId: number, files: File[]) => {
-  uploadedFiles.set(uploadId, files);
+interface UploadBatch {
+  entries: UploadEntry[];
+  generateAiMetadata: boolean;
+}
+
+/**
+ * Stores the original upload batch (keyed by uploadId) to enable retry.
+ */
+const uploadRegistry = new Map<number, UploadBatch>();
+
+const registerUploadEntries = (
+  uploadId: number,
+  entries: UploadEntry[],
+  generateAiMetadata: boolean
+) => {
+  uploadRegistry.set(uploadId, { entries, generateAiMetadata });
 };
 
-/**
- * Retrieves stored files for an upload.
- */
-const getUploadedFiles = (uploadId: number): File[] | undefined => {
-  return uploadedFiles.get(uploadId);
+const getUploadEntries = (uploadId: number): UploadBatch | undefined => {
+  return uploadRegistry.get(uploadId);
 };
 
 /**
  * Manages abort controllers for in-flight uploads.
  *
  * Design decision: Uses a Map to track uploads by their unique uploadId.
- * This approach is necessary because:
- * 1. Redux state cannot store function references (abort controllers)
- * 2. RTK Query's signal is only accessible within the queryFn
- * 3. The upload is triggered in AssetsPage but cancelled from UploadProgressDialog
- *
- * The uploadId ensures we abort the correct upload even if multiple uploads
- * are queued, though the current UI prevents simultaneous uploads.
+ * Redux state cannot store function references (abort controllers), RTK Query's
+ * signal is only accessible within the queryFn, and the upload is triggered in
+ * AssetsPage but cancelled from UploadProgressDialog.
  */
 const abortControllers = new Map<number, AbortController>();
 
-/**
- * Registers an abort controller for a specific upload.
- * Called internally when an upload starts.
- */
 const registerAbortController = (uploadId: number, controller: AbortController) => {
   abortControllers.set(uploadId, controller);
 };
 
-/**
- * Removes an abort controller when an upload completes or is aborted.
- */
 const unregisterAbortController = (uploadId: number) => {
   abortControllers.delete(uploadId);
 };
@@ -105,6 +122,184 @@ export const abortUpload = (uploadId: number) => {
     unregisterAbortController(uploadId);
   }
 };
+
+/**
+ * Error shape returned by upload operations.
+ * Matches RTK Query's expected return type for queryFn.
+ */
+interface UploadError {
+  name: 'UnknownError';
+  message: string;
+  status?: number;
+}
+
+/**
+ * The store's dispatch also accepts thunks, which is what RTK Query's
+ * `endpoint.initiate(...)` returns — the plain `Dispatch` action type can't express that.
+ */
+type AppDispatch = Dispatch &
+  (<T>(thunk: T) => T extends (...args: never[]) => infer R ? R : never);
+
+type SequentialUploadResult =
+  | { data: UploadedFile[]; error?: undefined }
+  | { error: UploadError; data?: undefined };
+
+/** Maps a server per-file outcome onto the row's terminal metadata status. */
+const METADATA_STATUS_BY_RESULT: Record<
+  UnstableGenerateAIMetadata.FileStatus,
+  FileMetadataResultStatus
+> = {
+  success: 'generated',
+  skipped: 'skipped',
+  error: 'failed',
+};
+
+/**
+ * Kicks off AI metadata generation for a freshly uploaded file.
+ *
+ * Deliberately fire-and-forget — the caller must NOT await it:
+ *  - generation for file N overlaps the upload of file N+1;
+ *  - a generation failure can never affect the upload result (the upload already
+ *    succeeded), which is why the promise is fully swallowed here.
+ *
+ * Every uploaded file is sent, including non-images: the server already classifies
+ * them (`ai-metadata.generateForFiles` returns `skipped` for anything whose mime
+ * isn't `image/*`) and duplicating that rule here would let the two drift apart.
+ * The upshot is that a non-image now reports "Metadata generation skipped" rather
+ * than silently showing no metadata state at all.
+ */
+export const maybeGenerateMetadata = ({
+  file,
+  index,
+  uploadId,
+  enabled,
+  dispatch,
+}: {
+  file: UploadedFile;
+  index: number;
+  uploadId: number;
+  enabled: boolean;
+  dispatch: Dispatch;
+}): void => {
+  if (!enabled || typeof file.id !== 'number') {
+    return;
+  }
+
+  dispatch(setFileMetadataGenerating({ index, uploadId }));
+
+  // `uploadApi` is declared below but only read at call time, long after the module
+  // has finished evaluating.
+  const promise = (dispatch as AppDispatch)(
+    uploadApi.endpoints.generateAiMetadata.initiate({ fileIds: [file.id] })
+  );
+
+  promise
+    .unwrap()
+    .then((results) => {
+      const result = results?.find((r) => r.id === file.id) ?? results?.[0];
+      dispatch(
+        setFileMetadataResult({
+          index,
+          uploadId,
+          status: result ? METADATA_STATUS_BY_RESULT[result.status] : 'failed',
+        })
+      );
+    })
+    .catch(() => {
+      dispatch(setFileMetadataResult({ index, uploadId, status: 'failed' }));
+    });
+};
+
+/**
+ * Uploads the given entry indices one at a time through the single-file endpoint.
+ *
+ * For each file: dispatches "uploading", wires `XHR.upload.onprogress` through a
+ * per-frame batcher to `setFileProgress`, awaits the XHR, then dispatches
+ * "complete" or "error". Each file is wrapped in its own try/catch so one failure
+ * does not stop the batch. An abort stops the loop without starting further files.
+ */
+const runSequentialUpload = async ({
+  entries,
+  indices,
+  token,
+  uploadId,
+  abortController,
+  dispatch,
+  generateAiMetadata,
+}: {
+  entries: UploadEntry[];
+  indices: number[];
+  token: string | null | undefined;
+  uploadId: number;
+  abortController: AbortController;
+  dispatch: Dispatch;
+  generateAiMetadata: boolean;
+}): Promise<SequentialUploadResult> => {
+  const url = `${window.strapi.backendURL}/upload/unstable/upload-file`;
+  const uploaded: UploadedFile[] = [];
+
+  for (const index of indices) {
+    if (abortController.signal.aborted) {
+      break;
+    }
+
+    const entry = entries[index];
+    if (!entry) {
+      // eslint-disable-next-line no-continue
+      continue;
+    }
+
+    const fileName = entry.fileInfo?.name ?? entry.file.name;
+
+    dispatch(setFileUploading({ name: fileName, index, size: entry.file.size }));
+
+    const formData = new FormData();
+    formData.append('files', entry.file);
+    formData.append('fileInfo', JSON.stringify(entry.fileInfo));
+
+    // Coalesce high-frequency progress events into one dispatch per frame.
+    const batcher = createRafBatcher<number>((bytes) => {
+      dispatch(setFileProgress({ index, bytes }));
+    });
+
+    try {
+      const file = await uploadFileViaXHR(url, token, formData, abortController.signal, (bytes) =>
+        batcher.schedule(bytes)
+      );
+      batcher.cancel();
+      uploaded.push(file);
+      dispatch(setFileComplete({ index, file }));
+
+      // Not awaited: overlaps with the next file's upload and can't fail the batch.
+      maybeGenerateMetadata({
+        file,
+        index,
+        uploadId,
+        enabled: generateAiMetadata,
+        dispatch,
+      });
+    } catch (err) {
+      batcher.cancel();
+
+      if (err instanceof UploadAbortedError) {
+        // Batch was cancelled — stop without starting further files.
+        // cancelUpload (dispatched from the dialog) marks the remaining rows.
+        break;
+      }
+
+      const message = err instanceof Error ? err.message : 'Upload failed';
+      dispatch(setFileError({ index, name: fileName, message }));
+    }
+  }
+
+  unregisterAbortController(uploadId);
+
+  return { data: uploaded };
+};
+
+/* -------------------------------------------------------------------------------------------------
+ * URL upload flow (SSE) — kept as-is for this iteration
+ * -----------------------------------------------------------------------------------------------*/
 
 /**
  * Parses a raw SSE text chunk into event/data pairs.
@@ -139,39 +334,6 @@ const parseSSEEvents = (chunk: string): Array<{ event: string; data: string }> =
 };
 
 /**
- * Makes a streaming upload request to the server.
- *
- * We use fetch directly instead of RTK Query's fetchBaseQuery because:
- * 1. We need access to the raw Response to read the body as a stream
- * 2. RTK Query's baseQuery awaits the full response and parses it as JSON,
- *    which doesn't work for Server-Sent Events (SSE) streaming
- * 3. The stream must be read incrementally via response.body.getReader()
- *    to dispatch progress updates as files upload
- */
-const fetchUploadStream = async ({
-  token,
-  formData,
-  signal,
-}: {
-  token: string | null | undefined;
-  formData: FormData;
-  signal: AbortSignal;
-}): Promise<Response> => {
-  const backendURL = window.strapi.backendURL;
-  const headers: Record<string, string> = {};
-  if (token) {
-    headers.Authorization = `Bearer ${token}`;
-  }
-
-  return fetch(`${backendURL}/upload/unstable/stream`, {
-    method: 'POST',
-    headers,
-    body: formData,
-    signal,
-  });
-};
-
-/**
  * Makes a streaming upload-from-URLs request to the server.
  * Sends URLs as JSON body instead of FormData.
  */
@@ -203,29 +365,20 @@ const fetchUrlUploadStream = async ({
 };
 
 /**
- * Options for processing an SSE upload stream.
- */
-interface ProcessSSEStreamOptions {
-  response: Response;
-  dispatch: Dispatch;
-  indexMapper?: (serverIndex: number) => number;
-}
-
-/**
- * Processes an SSE stream from the upload endpoint.
+ * Processes an SSE stream from the URL upload endpoint.
  * Dispatches Redux actions for each file event and returns the final result.
- *
- * @param options.response - The fetch Response object with SSE body
- * @param options.dispatch - Redux dispatch function
- * @param options.indexMapper - Optional function to map server indices to state indices (for retry)
- * @param options.logPrefix - Optional prefix for console logs
- * @returns The stream result or null if no files completed
  */
 const processSSEStream = async ({
   response,
   dispatch,
-  indexMapper = (i) => i,
-}: ProcessSSEStreamOptions): Promise<CreateFilesStream.Response | null> => {
+  uploadId,
+  generateAiMetadata,
+}: {
+  response: Response;
+  dispatch: Dispatch;
+  uploadId: number;
+  generateAiMetadata: boolean;
+}): Promise<CreateFilesStream.Response | null> => {
   const reader = response.body!.getReader();
   const decoder = new TextDecoder();
   let streamResult: CreateFilesStream.Response | null = null;
@@ -255,52 +408,36 @@ const processSSEStream = async ({
 
     for (const { event, data } of events) {
       const parsed = JSON.parse(data);
-      const mappedIndex = indexMapper(parsed.index as number);
+      const index = parsed.index as number;
 
       switch (event) {
         case 'file:fetching': {
           // URL is being fetched server-side - mark as uploading (processing)
-          dispatch(
-            setFileUploading({
-              name: parsed.url as string,
-              index: mappedIndex,
-              total: parsed.total as number,
-              size: 0,
-            })
-          );
+          dispatch(setFileUploading({ name: parsed.url as string, index, size: 0 }));
           break;
         }
         case 'file:uploading': {
           const payload = parsed as CreateFilesStreamEvents.FileUploadingEvent;
-          dispatch(
-            setFileUploading({
-              name: payload.name,
-              index: mappedIndex,
-              total: payload.total,
-              size: payload.size,
-            })
-          );
+          dispatch(setFileUploading({ name: payload.name, index, size: payload.size }));
           break;
         }
         case 'file:complete': {
           const payload = parsed as CreateFilesStreamEvents.FileCompleteEvent;
-          dispatch(
-            setFileComplete({
-              index: mappedIndex,
-              file: payload.file,
-            })
-          );
+          dispatch(setFileComplete({ index, file: payload.file }));
+
+          // Same fire-and-forget semantics as the file flow.
+          maybeGenerateMetadata({
+            file: payload.file,
+            index,
+            uploadId,
+            enabled: generateAiMetadata,
+            dispatch,
+          });
           break;
         }
         case 'file:error': {
           const payload = parsed as CreateFilesStreamEvents.FileErrorEvent;
-          dispatch(
-            setFileError({
-              index: mappedIndex,
-              name: payload.name,
-              message: payload.message,
-            })
-          );
+          dispatch(setFileError({ index, name: payload.name, message: payload.message }));
           break;
         }
         case 'stream:complete': {
@@ -320,117 +457,6 @@ const processSSEStream = async ({
   return streamResult;
 };
 
-/**
- * Options for performing a streaming upload.
- */
-interface PerformStreamUploadOptions {
-  token: string | null | undefined;
-  formData: FormData;
-  abortController: AbortController;
-  uploadId: number;
-  dispatch: Dispatch;
-  indexMapper?: (serverIndex: number) => number;
-  onUploadFailed?: (message: string) => void;
-}
-
-/**
- * Error shape returned by upload operations.
- */
-interface UploadError {
-  name: 'UnknownError';
-  message: string;
-  status?: number;
-}
-
-/**
- * Result of a streaming upload operation.
- * Matches RTK Query's expected return type for queryFn.
- */
-type UploadResult =
-  | { data: CreateFilesStream.Response; error?: undefined }
-  | { error: UploadError; data?: undefined };
-
-/**
- * Performs the actual streaming upload to the server.
- * Shared by uploadFilesStream, retryCancelledFilesStream, and uploadFromUrls.
- *
- * @param options - Upload configuration
- * @returns The upload result or error
- */
-const performStreamUpload = async ({
-  token,
-  formData,
-  abortController,
-  uploadId,
-  dispatch,
-  indexMapper = (i) => i,
-  onUploadFailed = (message) => dispatch(setUploadFailed({ message })),
-}: PerformStreamUploadOptions): Promise<UploadResult> => {
-  try {
-    const response = await fetchUploadStream({
-      token,
-      formData,
-      signal: abortController.signal,
-    });
-
-    if (!response.ok || !response.body) {
-      unregisterAbortController(uploadId);
-
-      let errorMessage = 'Upload request failed';
-      try {
-        const errorData = await response.json();
-        if (errorData.error?.message) {
-          errorMessage = errorData.error.message;
-        } else if (errorData.message) {
-          errorMessage = errorData.message;
-        }
-      } catch {
-        errorMessage = `Upload failed with status ${response.status}`;
-      }
-
-      onUploadFailed(errorMessage);
-
-      return {
-        error: {
-          name: 'UnknownError',
-          message: errorMessage,
-          status: response.status,
-        },
-      };
-    }
-
-    const streamResult = await processSSEStream({
-      response,
-      dispatch,
-      indexMapper,
-    });
-
-    unregisterAbortController(uploadId);
-
-    if (streamResult && streamResult.data.length > 0) {
-      return { data: streamResult };
-    }
-
-    return { data: { data: [], errors: [] } };
-  } catch (err) {
-    unregisterAbortController(uploadId);
-
-    if (err instanceof DOMException && err.name === 'AbortError') {
-      return { error: { name: 'UnknownError', message: 'Upload cancelled' } };
-    }
-
-    const errorMessage = err instanceof Error ? err.message : 'Network error occurred';
-    onUploadFailed(errorMessage);
-
-    return {
-      error: {
-        name: 'UnknownError',
-        message: errorMessage,
-      },
-    };
-  }
-};
-
 const uploadApi = adminApi
   .enhanceEndpoints({
     addTagTypes: ['Asset', 'Folder'],
@@ -438,112 +464,129 @@ const uploadApi = adminApi
   .injectEndpoints({
     endpoints: (builder) => ({
       /**
-       * Stream upload files to the /upload/unstable/stream endpoint.
-       * Reads SSE stream for per-file progress updates.
+       * Upload files sequentially, one request per file, to `/upload/unstable/upload-file`.
+       * Real per-file byte progress comes from `XHR.upload.onprogress`.
        */
-      uploadFilesStream: builder.mutation<CreateFilesStream.Response, UploadFilesArgs>({
-        queryFn: async ({ formData, totalFiles }, { dispatch, getState }) => {
+      uploadFiles: builder.mutation<UploadedFile[], UploadFilesArgs>({
+        queryFn: async ({ formData, totalFiles, generateAiMetadata }, { dispatch, getState }) => {
           const token = (getState() as RootState).admin_app?.token;
 
-          // Extract file names and sizes from FormData
+          // Extract the original files and their per-file fileInfo from the combined FormData.
           const files = formData.getAll('files') as File[];
           const fileInfoJson = formData.get('fileInfo') as string;
-          const fileInfo = JSON.parse(fileInfoJson) as Array<{ name: string }>;
-          const fileNames = fileInfo.map((info) => info.name);
-          const fileSizes = files.map((file) => file.size);
+          const fileInfoArray = JSON.parse(fileInfoJson) as UploadFileInfo[];
+
+          const entries: UploadEntry[] = files.map((file, index) => ({
+            file,
+            fileInfo: fileInfoArray[index] ?? {
+              name: file.name,
+              caption: null,
+              alternativeText: null,
+              folder: null,
+            },
+          }));
+
+          const fileNames = entries.map((entry) => entry.fileInfo.name ?? entry.file.name);
+          const fileSizes = entries.map((entry) => entry.file.size);
 
           // Open the progress dialog
           dispatch(openUploadProgress({ totalFiles, fileNames, fileSizes }));
-          dispatch(updateProgress(0));
 
           // Get the uploadId from state after dispatching
           const uploadId = (getState() as RootState).uploadProgress.uploadId;
 
-          // Store original files for retry functionality
-          registerUploadedFiles(uploadId, files);
+          // Store original entries for retry functionality
+          registerUploadEntries(uploadId, entries, generateAiMetadata);
 
-          // Create abort controller for this upload
+          // One AbortController per batch
           const abortController = new AbortController();
           registerAbortController(uploadId, abortController);
 
-          return performStreamUpload({
+          return runSequentialUpload({
+            entries,
+            indices: entries.map((_, index) => index),
             token,
-            formData,
-            abortController,
             uploadId,
+            abortController,
             dispatch,
+            generateAiMetadata,
           });
         },
         invalidatesTags: [{ type: 'Asset', id: 'LIST' }],
       }),
 
       /**
-       * Retry uploading cancelled files.
-       * Retrieves original File objects and re-uploads only the cancelled ones.
+       * Upload a single, already-prepared file WITHOUT opening the global
+       * upload-progress dialog. For flows that create one asset programmatically
+       * (e.g. crop → "Save as copy"), where the bulk-upload progress UI is
+       * inappropriate. Same endpoint as `uploadFiles`, minus the progress/retry
+       * machinery.
        */
-      retryCancelledFilesStream: builder.mutation<CreateFilesStream.Response, void>({
-        queryFn: async (_, { dispatch, getState }) => {
+      uploadFileSilently: builder.mutation<UploadedFile, UploadEntry>({
+        queryFn: async ({ file, fileInfo }, { getState }) => {
           const token = (getState() as RootState).admin_app?.token;
-          const { uploadId, files: stateFiles } = (getState() as RootState).uploadProgress;
+          const url = `${window.strapi.backendURL}/upload/unstable/upload-file`;
 
-          // Get cancelled files with their original indices
-          const cancelledFiles = stateFiles.filter((f) => f.status === 'cancelled');
-          if (cancelledFiles.length === 0) {
+          const formData = new FormData();
+          formData.append('files', file);
+          formData.append('fileInfo', JSON.stringify(fileInfo));
+
+          try {
+            const uploaded = await uploadFileViaXHR(
+              url,
+              token,
+              formData,
+              new AbortController().signal,
+              () => {}
+            );
+            return { data: uploaded };
+          } catch (err) {
+            const message = err instanceof Error ? err.message : 'Upload failed';
+            return { error: { name: 'UnknownError', message } };
+          }
+        },
+        invalidatesTags: [{ type: 'Asset', id: 'LIST' }],
+      }),
+
+      /**
+       * Retry uploading cancelled files.
+       * Maps cancelled rows back to their original entries and re-runs only those
+       * through the same sequential loop with a fresh AbortController.
+       */
+      retryCancelledFiles: builder.mutation<UploadedFile[], void>({
+        queryFn: async (_, { dispatch, getState }) => {
+          const { uploadId, files: stateFiles } = (getState() as RootState).uploadProgress;
+          const token = (getState() as RootState).admin_app?.token;
+
+          const cancelledIndices = stateFiles
+            .filter((f) => f.status === 'cancelled')
+            .map((f) => f.index);
+
+          if (cancelledIndices.length === 0) {
             return { error: { name: 'UnknownError', message: 'No cancelled files to retry' } };
           }
 
-          // Get the original File objects
-          const originalFiles = getUploadedFiles(uploadId);
-          if (!originalFiles) {
+          const batch = getUploadEntries(uploadId);
+          if (!batch) {
             return { error: { name: 'UnknownError', message: 'Original files not found' } };
           }
 
-          // Build mapping from new index to original index
-          const indexMapping = cancelledFiles.map((f) => f.index);
-          const filesToRetry = cancelledFiles.map((f) => originalFiles[f.index]);
-
-          // Reset cancelled files to pending
+          // Reset cancelled files back to pending
           dispatch(retryCancelledFiles());
 
-          // Build FormData for retry
-          const formData = new FormData();
-          const fileInfoArray = filesToRetry.map((file) => ({
-            name: file.name,
-            caption: null,
-            alternativeText: null,
-            folder: null, // TODO: preserve folder from original upload if needed
-          }));
-
-          filesToRetry.forEach((file) => {
-            formData.append('files', file);
-          });
-          formData.append('fileInfo', JSON.stringify(fileInfoArray));
-
-          // Create abort controller for this retry
+          // Fresh AbortController for the retry run
           const abortController = new AbortController();
           registerAbortController(uploadId, abortController);
 
-          // Custom error handler: mark individual retried files as failed
-          const onUploadFailed = (message: string) => {
-            for (const originalIndex of indexMapping) {
-              dispatch(
-                setFileError({
-                  index: originalIndex,
-                  name: stateFiles[originalIndex].name,
-                  message,
-                })
-              );
-            }
-          };
-
-          return performStreamUpload({
+          return runSequentialUpload({
+            entries: batch.entries,
+            indices: cancelledIndices,
             token,
-            formData,
-            abortController,
             uploadId,
+            abortController,
             dispatch,
-            indexMapper: (serverIndex) => indexMapping[serverIndex],
-            onUploadFailed,
+            // Replay the retried rows with the flag the batch was started with.
+            generateAiMetadata: batch.generateAiMetadata,
           });
         },
         invalidatesTags: [{ type: 'Asset', id: 'LIST' }],
@@ -551,10 +594,10 @@ const uploadApi = adminApi
 
       /**
        * Upload files from URLs.
-       * Sends URLs to the server which fetches and uploads them.
+       * Sends URLs to the server which fetches and uploads them (SSE flow, unchanged).
        */
       uploadFromUrls: builder.mutation<CreateFilesStream.Response, UploadFromUrlsArgs>({
-        queryFn: async ({ urls, folderId }, { dispatch, getState }) => {
+        queryFn: async ({ urls, folderId, generateAiMetadata }, { dispatch, getState }) => {
           const token = (getState() as RootState).admin_app?.token;
 
           // Extract filenames from URLs for the progress dialog
@@ -567,7 +610,6 @@ const uploadApi = adminApi
               fileNames,
             })
           );
-          dispatch(updateProgress(0));
 
           // Get the uploadId from state after dispatching
           const uploadId = (getState() as RootState).uploadProgress.uploadId;
@@ -615,6 +657,8 @@ const uploadApi = adminApi
             const streamResult = await processSSEStream({
               response,
               dispatch,
+              uploadId,
+              generateAiMetadata,
             });
 
             unregisterAbortController(uploadId);
@@ -644,12 +688,42 @@ const uploadApi = adminApi
         },
         invalidatesTags: [{ type: 'Asset', id: 'LIST' }],
       }),
+
+      /**
+       * Generate AI metadata (alt text + caption) for the given assets.
+       * Synchronous: resolves once every file has been processed and reports the
+       * outcome per file, so non-images and individual failures don't fail the
+       * whole batch. Existing alt text and captions are never overwritten.
+       *
+       * Lives here rather than in `assets.ts` because the upload flows dispatch it
+       * directly via `initiate()` after each file completes, and `assets.ts` already
+       * imports from this module — defining it there would be a circular import.
+       * Re-exported from `assets.ts` for the components that consume the hook.
+       */
+      generateAiMetadata: builder.mutation<
+        UnstableGenerateAIMetadata.Response['data'],
+        { fileIds: number[] }
+      >({
+        query: ({ fileIds }) => ({
+          url: '/upload/unstable/generate-ai-metadata',
+          method: 'POST',
+          data: { fileIds },
+        }),
+        transformResponse: (response: { data: UnstableGenerateAIMetadata.Response['data'] }) =>
+          response.data,
+        invalidatesTags: (_result, _error, { fileIds }) => [
+          ...fileIds.map((id) => ({ type: 'Asset' as const, id })),
+          { type: 'Asset' as const, id: 'LIST' },
+        ],
+      }),
     }),
   });
 
 export const {
-  useUploadFilesStreamMutation,
-  useRetryCancelledFilesStreamMutation,
+  useUploadFilesMutation,
+  useUploadFileSilentlyMutation,
+  useRetryCancelledFilesMutation,
   useUploadFromUrlsMutation,
+  useGenerateAiMetadataMutation,
 } = uploadApi;
 export { uploadApi };
