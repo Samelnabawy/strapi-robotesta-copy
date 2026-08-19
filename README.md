@@ -1,7 +1,3 @@
-> **Test copy.** This repository is a snapshot copy of an open-source project, made to test Robotesta end to end.
-> It is not the project's home and is not maintained: no history, no releases, no support. The project's own licence
-> (LICENSE) applies to its code. Issues and pull requests here are copies, with people's handles removed.
-
 <p align="center">
   <a href="https://strapi.io/#gh-light-mode-only">
     <img src="https://strapi.io/assets/strapi-logo-dark.svg" width="318px" alt="Strapi logo" />
