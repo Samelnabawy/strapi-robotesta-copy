@@ -14,7 +14,8 @@ import {
   prop,
 } from 'lodash/fp';
 import type { Core, Data } from '@strapi/types';
-import { errors } from '@strapi/utils';
+import { errors, emitAudit } from '@strapi/utils';
+import type { Ability } from '@casl/ability';
 import type {
   Update,
   ContentApiApiToken,
@@ -26,12 +27,24 @@ import constants from './constants';
 import { getService } from '../utils';
 import permissionDomain from '../domain/permission';
 import { validatePermissionsExist } from '../validation/permission';
+import { checkExpiry, updateLastUsedAt } from '../strategies/api-token-utils';
+import {
+  AUDITED_EVENTS,
+  getTokenChanges,
+  toActionRefs,
+  toAdminPermissionRefs,
+} from '../audit-logs/tokens';
+import type { PermissionRef, TokenKind } from '../audit-logs/tokens';
 
 type AnyApiToken = ContentApiApiToken | AdminApiToken;
 
 const { SUPER_ADMIN_CODE } = constants;
 
-const { ValidationError, NotFoundError } = errors;
+const { ValidationError, NotFoundError, UnauthorizedError } = errors;
+
+export type AdminTokenAuthenticationResult =
+  | { authenticated: false; error?: InstanceType<typeof UnauthorizedError> }
+  | { authenticated: true; credentials: AdminApiToken; user: AdminUser; ability: Ability };
 
 const assertOwnerMatchesCallingUser = async (
   adminUserOwner: Data.ID,
@@ -64,6 +77,20 @@ const isSuperAdmin = (user: AdminUser | undefined): boolean =>
 const getOwnerId = (token: AdminApiToken): string => {
   const owner = token.adminUserOwner;
   return String(typeof owner === 'object' ? owner.id : owner);
+};
+
+const resolveAdminTokenOwnerId = (token: AdminApiToken): Data.ID | null => {
+  const owner = token.adminUserOwner;
+
+  if (owner === null || owner === undefined) {
+    return null;
+  }
+
+  if (typeof owner === 'object') {
+    return owner.id;
+  }
+
+  return owner;
 };
 
 const toAdminTokenOwner = (
@@ -101,6 +128,7 @@ const SELECT_FIELDS = [
 ];
 
 const POPULATE_FIELDS = ['permissions', 'adminPermissions', 'adminUserOwner'];
+const UPDATABLE_FIELDS = ['name', 'description', 'type'] as const;
 
 // TODO: we need to ensure the permissions are actually valid registered permissions!
 
@@ -661,6 +689,51 @@ const hash = (accessKey: string) => {
   return crypto.createHmac('sha512', salt).update(accessKey).digest('hex');
 };
 
+const authenticateAdminToken = async (
+  accessToken: string
+): Promise<AdminTokenAuthenticationResult> => {
+  const apiToken = (await getBy({ accessKey: hash(accessToken) })) as AdminApiToken | null;
+
+  if (apiToken === null || apiToken === undefined) {
+    return { authenticated: false };
+  }
+
+  if (apiToken.kind !== 'admin') {
+    return { authenticated: false };
+  }
+
+  const expiryError = checkExpiry(apiToken);
+  if (expiryError !== null) {
+    return { authenticated: false, error: expiryError };
+  }
+
+  const ownerId = resolveAdminTokenOwnerId(apiToken);
+  if (ownerId === null) {
+    return { authenticated: false, error: new UnauthorizedError('Token owner not found') };
+  }
+
+  const user = await strapi.db
+    .query('admin::user')
+    .findOne({ where: { id: ownerId }, populate: ['roles'] });
+
+  if (user === null || user === undefined) {
+    return { authenticated: false, error: new UnauthorizedError('Token owner not found') };
+  }
+
+  if (user.isActive !== true || user.blocked === true) {
+    return { authenticated: false, error: new UnauthorizedError('Token owner is deactivated') };
+  }
+
+  await updateLastUsedAt(apiToken);
+
+  const ability = await getService('permission').engine.generateTokenAbility(
+    apiToken.adminPermissions ?? [],
+    user
+  );
+
+  return { authenticated: true, credentials: apiToken, user, ability };
+};
+
 const getExpirationFields = (lifespan: AnyApiToken['lifespan']) => {
   // it must be nil or a finite number >= 0
   const isValidNumber = isNumber(lifespan) && Number.isFinite(lifespan) && lifespan > 0;
@@ -732,6 +805,19 @@ const create = async <K extends AnyApiToken['kind']>(
       }
     }
 
+    await emitAudit({ strapi }, AUDITED_EVENTS.TOKEN_CREATE, {
+      tokenId: apiToken.id,
+      name: apiToken.name,
+      kind: 'content-api',
+      description: apiToken.description ?? null,
+      lifespan: apiToken.lifespan,
+      expiresAt: apiToken.expiresAt,
+      type: apiToken.type,
+      ...(apiToken.type === constants.API_TOKEN_TYPE.CUSTOM && {
+        permissions: result.permissions ?? [],
+      }),
+    });
+
     // Casted to any to avoid complex type duplication
     return omit(['adminPermissions', 'adminUserOwner'], result) as any;
   }
@@ -788,6 +874,17 @@ const create = async <K extends AnyApiToken['kind']>(
     }
   }
 
+  await emitAudit({ strapi }, AUDITED_EVENTS.TOKEN_CREATE, {
+    tokenId: apiToken.id,
+    name: apiToken.name,
+    kind: 'admin',
+    adminUserOwner: ownerId,
+    description: apiToken.description ?? null,
+    lifespan: apiToken.lifespan,
+    expiresAt: apiToken.expiresAt,
+    permissions: toAdminPermissionRefs((result as AdminApiToken).adminPermissions),
+  });
+
   // Casted to any to avoid complex type duplication
   return {
     ...(omit(['permissions'], result) as object),
@@ -801,7 +898,9 @@ const regenerate = async (id: string | number): Promise<ContentApiApiToken | Adm
   const encryptedKey = encryptionService.encrypt(accessKey);
 
   const apiToken: AnyApiToken = await strapi.db.query('admin::api-token').update({
-    select: ['id', 'accessKey'],
+    select: ['id', 'name', 'accessKey', 'kind'],
+    // The owner id only, for the audit row; it is stripped from the response below
+    populate: { adminUserOwner: { select: ['id'] } },
     where: { id },
     data: {
       accessKey: hash(accessKey),
@@ -813,10 +912,21 @@ const regenerate = async (id: string | number): Promise<ContentApiApiToken | Adm
     throw new NotFoundError('The provided token id does not exist');
   }
 
+  const ownerId =
+    apiToken.kind === 'admin' ? resolveAdminTokenOwnerId(apiToken as AdminApiToken) : null;
+
+  await emitAudit({ strapi }, AUDITED_EVENTS.TOKEN_REGENERATE, {
+    tokenId: apiToken.id,
+    name: apiToken.name,
+    kind: (apiToken.kind ?? 'content-api') as TokenKind,
+    ...(ownerId != null && { adminUserOwner: ownerId }),
+  });
+
   return {
-    ...apiToken,
+    ...omit(['adminUserOwner'], apiToken),
+    kind: (apiToken.kind ?? 'content-api') as AnyApiToken['kind'],
     accessKey,
-  };
+  } as any;
 };
 
 const checkSaltIsDefined = () => {
@@ -884,7 +994,10 @@ const list = async <K extends AnyApiToken['kind']>(
         })
       : ({
           ...(omit(['permissions'], token) as object),
-          adminUserOwner: toAdminTokenOwner(token.adminUserOwner),
+          adminUserOwner:
+            token.adminUserOwner !== null && token.adminUserOwner !== undefined
+              ? toAdminTokenOwner(token.adminUserOwner)
+              : null,
         } as any)
   );
 };
@@ -913,14 +1026,33 @@ const revoke = async (id: string | number): Promise<AnyApiToken> => {
     .query('admin::api-token')
     .delete({ select: SELECT_FIELDS, populate: POPULATE_FIELDS, where: { id } });
 
-  if (deletedToken === null || deletedToken === undefined || deletedToken.kind !== 'admin') {
+  if (deletedToken === null || deletedToken === undefined) {
     return deletedToken;
   }
 
-  return {
+  const ownerId =
+    deletedToken.kind === 'admin' ? resolveAdminTokenOwnerId(deletedToken as AdminApiToken) : null;
+
+  await emitAudit({ strapi }, AUDITED_EVENTS.TOKEN_DELETE, {
+    tokenId: deletedToken.id,
+    name: deletedToken.name,
+    kind: (deletedToken.kind ?? 'content-api') as TokenKind,
+    ...(ownerId != null && { adminUserOwner: ownerId }),
+  });
+
+  if (deletedToken.kind === 'admin') {
+    return {
+      ...deletedToken,
+      adminUserOwner: toAdminTokenOwner(deletedToken.adminUserOwner),
+    };
+  }
+
+  // content-api tokens (including legacy null-kind rows): normalise shape
+  return omit(['adminPermissions', 'adminUserOwner'], {
     ...deletedToken,
-    adminUserOwner: toAdminTokenOwner(deletedToken.adminUserOwner),
-  };
+    kind: 'content-api' as const,
+    permissions: flattenTokenPermissions(deletedToken.permissions),
+  }) as ContentApiApiToken;
 };
 
 /**
@@ -944,27 +1076,68 @@ const update = async (
   id: string | number,
   attributes: Update.Request['body']
 ): Promise<AnyApiToken> => {
-  const originalToken = await strapi.db
-    .query('admin::api-token')
-    .findOne({ select: SELECT_FIELDS, populate: ['adminUserOwner'], where: { id } });
+  const originalToken = await strapi.db.query('admin::api-token').findOne({
+    select: SELECT_FIELDS,
+    populate: ['adminUserOwner', 'permissions', 'adminPermissions'],
+    where: { id },
+  });
 
   if (!originalToken) {
     throw new NotFoundError('Token not found');
   }
 
+  // Populated with its permissions: the audit row for this update lists what changed,
+  // so the state before the write is needed. `type` is a content-api concept: admin
+  // tokens only carry the column default.
+  const previousSnapshot = {
+    name: originalToken.name,
+    description: originalToken.description,
+    ...(originalToken.kind !== 'admin' && { type: originalToken.type }),
+    permissions:
+      originalToken.kind === 'admin'
+        ? toAdminPermissionRefs(originalToken.adminPermissions)
+        : toActionRefs(originalToken.permissions),
+  };
+
+  const emitUpdate = async (
+    kind: TokenKind,
+    next: {
+      name: string;
+      description: string | null;
+      type?: string | null;
+      permissions: PermissionRef[];
+    },
+    adminUserOwner?: Data.ID | null
+  ) => {
+    const changes = getTokenChanges(previousSnapshot, next);
+
+    if (Object.keys(changes).length === 0) {
+      return;
+    }
+
+    await emitAudit({ strapi }, AUDITED_EVENTS.TOKEN_UPDATE, {
+      tokenId: originalToken.id,
+      name: next.name,
+      kind,
+      changes,
+      ...(adminUserOwner != null && { adminUserOwner }),
+    });
+  };
+
   const raw = attributes as Record<string, unknown>;
 
-  // kind is immutable after creation
-  if (raw.kind !== undefined && raw.kind !== null && raw.kind !== originalToken.kind) {
+  // kind is immutable after creation.
+  // Null-kind rows are legacy content-api tokens — treat null and 'content-api' as the same
+  // effective value so that clients echoing back the normalised kind from a GET don't get rejected.
+  const effectiveStoredKind = originalToken.kind ?? 'content-api';
+  if (raw.kind !== undefined && raw.kind !== null && raw.kind !== effectiveStoredKind) {
     throw new ValidationError('kind is immutable after creation');
   }
-
-  assertValidLifespan(attributes.lifespan);
 
   let clampedAdminPermissions: PermissionInput[] | undefined;
   let tokenOwnerUser: AdminUser | undefined;
 
-  if (originalToken.kind === 'content-api') {
+  if (originalToken.kind === null || originalToken.kind === 'content-api') {
     assertLegacyKindFields(attributes as ContentApiApiTokenBody);
 
     const incomingType = raw.type as ContentApiApiToken['type'] | undefined;
@@ -976,10 +1149,7 @@ const update = async (
 
     // Only re-validate if permissions or type are being changed
     if (incomingPermissions !== undefined || changingTypeToCustom) {
-      assertCustomTokenPermissionsValidity(
-        resolvedType,
-        incomingPermissions ?? (originalToken.permissions as string[])
-      );
+      assertCustomTokenPermissionsValidity(resolvedType, incomingPermissions);
     }
   } else if (originalToken.kind === 'admin') {
     assertAdminKindFields(attributes as AdminTokenBody);
@@ -1019,14 +1189,20 @@ const update = async (
     }
   }
 
+  const baseData = pick(UPDATABLE_FIELDS, attributes) as Record<string, unknown>;
+
+  // Migrate legacy null-kind rows to the explicit value on first write
+  if (originalToken.kind === null) {
+    baseData.kind = 'content-api';
+  }
+
   const updatedToken = await strapi.db.query('admin::api-token').update({
     select: SELECT_FIELDS,
     where: { id },
-    // kind is immutable — strip it along with relation fields so the DB write is clean
-    data: omit(['kind', 'permissions', 'adminPermissions', 'adminUserOwner'], attributes) as object,
+    data: baseData,
   });
 
-  if (originalToken.kind === 'content-api') {
+  if (originalToken.kind === null || originalToken.kind === 'content-api') {
     const incomingPermissions = raw.permissions as string[] | null | undefined;
 
     // custom tokens need to have their permissions updated as well
@@ -1073,10 +1249,16 @@ const update = async (
       .query('admin::api-token')
       .load(updatedToken, 'permissions');
 
-    return {
-      ...updatedToken,
-      permissions: permissionsFromDb ? permissionsFromDb.map((p: any) => p.action) : undefined,
-    } as AnyApiToken;
+    const permissions = permissionsFromDb ? toActionRefs(permissionsFromDb) : undefined;
+
+    await emitUpdate('content-api', {
+      name: updatedToken.name,
+      description: updatedToken.description ?? null,
+      type: updatedToken.type,
+      permissions: permissions ?? [],
+    });
+
+    return { ...updatedToken, permissions } as AnyApiToken;
   }
 
   // kind === 'admin'
@@ -1094,6 +1276,16 @@ const update = async (
   const adminUserOwnerFromDb = await strapi.db
     .query('admin::api-token')
     .load(updatedToken, 'adminUserOwner');
+
+  await emitUpdate(
+    'admin',
+    {
+      name: updatedToken.name,
+      description: updatedToken.description ?? null,
+      permissions: toAdminPermissionRefs(adminPermissionsFromDb || []),
+    },
+    resolveAdminTokenOwnerId(originalToken as AdminApiToken)
+  );
 
   return {
     ...updatedToken,
@@ -1163,6 +1355,7 @@ export interface ContentApiTokenService extends SharedTokenMethods {
 }
 
 export interface AdminTokenService extends SharedTokenMethods {
+  authenticateAdminToken(accessToken: string): Promise<AdminTokenAuthenticationResult>;
   create(attributes: AdminTokenBody, callingUser: AdminUser): Promise<AdminApiToken>;
   list(callingUser: AdminUser): Promise<AdminApiToken[]>;
   getById(id: string | number, options?: GetByOptions): Promise<AdminApiToken | null>;
@@ -1232,6 +1425,7 @@ function createTokenService(
 
   const svc: AdminTokenService = {
     ...shared,
+    authenticateAdminToken,
     create: (attributes: AdminTokenBody, callingUser: AdminUser) =>
       create({ ...attributes, kind: 'admin' }, callingUser) as Promise<AdminApiToken>,
     list: (callingUser: AdminUser) =>
@@ -1270,6 +1464,7 @@ export {
   update,
   getByName,
   getBy,
+  authenticateAdminToken,
   assignAdminPermissionsToToken,
   enforceAdminPermissionsCeiling,
   reconcileTokenPermissionsToUserCeiling,
