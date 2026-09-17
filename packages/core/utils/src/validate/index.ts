@@ -16,10 +16,11 @@ import * as visitors from './visitors';
 import * as validators from './validators';
 import traverseEntity from '../traverse-entity';
 
-import { traverseQueryFilters, traverseQuerySort, traverseQueryPopulate } from '../traverse';
+import { traverseQueryFilters, traverseQuerySort } from '../traverse';
 
 import { Model, Data } from '../types';
 import { ValidationError } from '../errors';
+import { validatePublicationFilterQueryParam } from '../publication-filter';
 
 const { ID_ATTRIBUTE, DOC_ID_ATTRIBUTE } = constants;
 
@@ -167,6 +168,11 @@ const createAPIValidators = (opts: APIOptions) => {
       throw new Error('Missing schema in validateQuery');
     }
 
+    // Core allowlisted params are not covered by route.request.query Zod (see getExtraQueryKeysFromRoute).
+    if ('publicationFilter' in query) {
+      validatePublicationFilterQueryParam(query.publicationFilter);
+    }
+
     if (strictParams) {
       const extraQueryKeys = getExtraQueryKeysFromRoute(route);
       const allowedKeys = [...ALLOWED_QUERY_PARAM_KEYS, ...extraQueryKeys];
@@ -297,20 +303,11 @@ const createAPIValidators = (opts: APIOptions) => {
     }
   };
 
-  const validatePopulate: ValidateFunc = async (populate, schema: Model, { auth } = {}) => {
+  const validatePopulate: ValidateFunc = async (populate, schema: Model) => {
     if (!schema) {
       throw new Error('Missing schema in sanitizePopulate');
     }
     const transforms = [validators.defaultValidatePopulate({ schema, getModel })];
-
-    if (auth) {
-      transforms.push(
-        traverseQueryPopulate(visitors.throwRestrictedRelations(auth), {
-          schema,
-          getModel,
-        })
-      );
-    }
 
     try {
       await pipeAsync(...transforms)(populate);
