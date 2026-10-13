@@ -98,6 +98,10 @@ export const ADMIN_PERMISSIONS_CE = {
       read: [{ action: 'admin::project-settings.read', subject: null }],
       update: [{ action: 'admin::project-settings.update', subject: null }],
     },
+    'debug-dump': {
+      main: [{ action: 'admin::debug-dump.read', subject: null }],
+      read: [{ action: 'admin::debug-dump.read', subject: null }],
+    },
     plugins: {
       main: [{ action: 'admin::marketplace.read', subject: null }],
       read: [{ action: 'admin::marketplace.read', subject: null }],
@@ -112,6 +116,13 @@ export const HOOKS = {
    * @type {string}
    */
   INJECT_COLUMN_IN_TABLE: 'Admin/CM/pages/ListView/inject-column-in-table',
+
+  /**
+   * Hook that allows to mutate the displayed filters of the list view
+   * @constant
+   * @type {string}
+   */
+  INJECT_LIST_VIEW_FILTERS: 'Admin/CM/pages/ListView/inject-in-filters',
 
   /**
    * Hook that allows to mutate the CM's collection types links pre-set filters
@@ -135,8 +146,10 @@ export const HOOKS = {
   MUTATE_SINGLE_TYPES_LINKS: 'Admin/CM/pages/App/mutate-single-types-links',
 };
 
-export interface SettingsMenuLink
-  extends Omit<StrapiAppSettingLink, 'Component' | 'permissions' | 'licenseOnly'> {
+export interface SettingsMenuLink extends Omit<
+  StrapiAppSettingLink,
+  'Component' | 'permissions' | 'licenseOnly'
+> {
   licenseOnly?: boolean;
 }
 
@@ -144,8 +157,6 @@ export type SettingsMenu = {
   admin: SettingsMenuLink[];
   global: SettingsMenuLink[];
 };
-
-const isAdminTokensFutureEnabled = () => window.strapi.future.isEnabled('adminTokens') === true;
 
 export const SETTINGS_LINKS_CE = (): SettingsMenu => ({
   global: [
@@ -214,15 +225,11 @@ export const SETTINGS_LINKS_CE = (): SettingsMenu => ({
       to: '/settings/users?pageSize=10&page=1&sort=firstname',
       id: 'users',
     },
-    ...(isAdminTokensFutureEnabled() === true
-      ? [
-          {
-            intlLabel: { id: 'Settings.adminTokens.title', defaultMessage: 'Admin Tokens' },
-            to: '/settings/admin-tokens',
-            id: 'admin-tokens',
-          },
-        ]
-      : []),
+    {
+      intlLabel: { id: 'Settings.adminTokens.title', defaultMessage: 'Admin Tokens' },
+      to: '/settings/admin-tokens',
+      id: 'admin-tokens',
+    },
     ...(!window.strapi.features.isEnabled(window.strapi.features.AUDIT_LOGS) &&
     window.strapi?.flags?.promoteEE
       ? [

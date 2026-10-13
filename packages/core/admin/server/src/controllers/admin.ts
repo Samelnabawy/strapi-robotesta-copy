@@ -1,12 +1,11 @@
+import _ from 'lodash';
 import type { Context } from 'koa';
 
 import path from 'path';
 
-import { map, values, sumBy, pipe, flatMap, propEq } from 'lodash/fp';
-import _ from 'lodash';
 import { exists } from 'fs-extra';
 import { env } from '@strapi/utils';
-import tsUtils from '@strapi/typescript-utils';
+import type { Struct } from '@strapi/types';
 import {
   validateUpdateProjectSettings,
   validateUpdateProjectSettingsFiles,
@@ -17,14 +16,27 @@ import { getService } from '../utils';
 import type {
   Init,
   GetProjectSettings,
+  GetProjectType,
   Information,
   Plugins,
   TelemetryProperties,
   UpdateProjectSettings,
   GetGuidedTourMeta,
+  DebugDump,
 } from '../../../shared/contracts/admin';
 
-const { isUsingTypeScript } = tsUtils;
+// Lazy: only resolved on first GET /admin/project-type request
+type TsUtilsModule = typeof import('@strapi/typescript-utils');
+let lazyTsUtils: TsUtilsModule | undefined;
+const isUsingTypeScript: TsUtilsModule['isUsingTypeScript'] = (
+  ...args: Parameters<TsUtilsModule['isUsingTypeScript']>
+) => {
+  if (!lazyTsUtils) {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    lazyTsUtils = require('@strapi/typescript-utils');
+  }
+  return (lazyTsUtils as TsUtilsModule).isUsingTypeScript(...args);
+};
 
 /**
  * A set of functions called "actions" for `Admin`
@@ -36,9 +48,9 @@ export default {
 
   // NOTE: admin/ee/server overrides this controller, and adds the EE features
   // This returns an empty feature list for CE
-  async getProjectType() {
+  async getProjectType(): Promise<GetProjectType.Response> {
     const flags = strapi.config.get('admin.flags', {});
-    return { data: { isEE: false, features: [], flags, ai: { enabled: false } } };
+    return { data: { isEE: false, isTrial: false, features: [], flags, ai: { enabled: false } } };
   },
 
   async init() {
@@ -107,12 +119,20 @@ export default {
     const numberOfComponents = _.size(strapi.components);
 
     const getNumberOfDynamicZones = () => {
-      return pipe(
-        map('attributes'),
-        flatMap(values),
-        // @ts-expect-error lodash types
-        sumBy(propEq('type', 'dynamiczone'))
-      )(strapi.contentTypes as any);
+      return Object.values(strapi.contentTypes)
+        .flatMap((contentType: Struct.ContentTypeSchema) => Object.values(contentType.attributes))
+        .filter((attribute) => attribute.type === 'dynamiczone').length;
+    };
+
+    const getNumberOfFolders = async (): Promise<number> => {
+      try {
+        const contentStructure = strapi.get('content-structure') as
+          { countGroups?: () => Promise<number> } | undefined;
+
+        return (await contentStructure?.countGroups?.()) ?? 0;
+      } catch {
+        return 0;
+      }
     };
 
     return {
@@ -123,6 +143,7 @@ export default {
         numberOfAllContentTypes, // TODO: V5: This event should be renamed numberOfContentTypes in V5 as the name is already taken to describe the number of content types using i18n.
         numberOfComponents,
         numberOfDynamicZones: getNumberOfDynamicZones(),
+        numberOfContentTypeFolders: await getNumberOfFolders(),
       },
     } satisfies TelemetryProperties.Response;
   },
@@ -151,6 +172,12 @@ export default {
     } satisfies Information.Response;
   },
 
+  async debugDump() {
+    const data = await getService('debug-dump').generate();
+
+    return { data } satisfies DebugDump.Response;
+  },
+
   async plugins(ctx: Context) {
     const enabledPlugins = strapi.config.get('enabledPlugins') as any;
 
@@ -175,7 +202,7 @@ export default {
         packageName: plugin.info.packageName,
       }));
 
-    ctx.send({ plugins }) satisfies Plugins.Response;
+    ctx.send({ plugins } satisfies Plugins.Response);
   },
 
   async licenseTrialTimeLeft() {

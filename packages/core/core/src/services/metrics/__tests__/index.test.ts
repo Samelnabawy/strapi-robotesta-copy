@@ -1,4 +1,4 @@
-import { get } from 'lodash/fp';
+import { get } from 'lodash';
 import metrics from '../index';
 
 const fetch = jest.fn(() => Promise.resolve());
@@ -14,7 +14,7 @@ describe('metrics', () => {
     const metricsInstance = metrics({
       config: {
         get(path: string | string[]) {
-          return get(path, this);
+          return get(this, path);
         },
         uuid: 'test',
         environment: 'dev',
@@ -53,7 +53,7 @@ describe('metrics', () => {
     const metricsInstance = metrics({
       config: {
         get(path: string | string[]) {
-          return get(path, this);
+          return get(this, path);
         },
         uuid: false,
         environment: 'dev',
@@ -89,7 +89,7 @@ describe('metrics', () => {
     const { send } = metrics({
       config: {
         get(path: string | string[]) {
-          return get(path, this);
+          return get(this, path);
         },
         uuid: 'test',
         environment: 'dev',
@@ -141,7 +141,7 @@ describe('metrics', () => {
     const { send } = metrics({
       config: {
         get(path: string | string[]) {
-          return get(path, this);
+          return get(this, path);
         },
         uuid: false,
         packageJsonStrapi: {},
@@ -176,7 +176,7 @@ describe('metrics', () => {
     const { send } = metrics({
       config: {
         get(path: string | string[]) {
-          return get(path, this);
+          return get(this, path);
         },
         uuid: 'test',
         environment: 'dev',
@@ -222,11 +222,50 @@ describe('metrics', () => {
     fetch.mockClear();
   });
 
+  test('Rate limits MCP request lifecycle events', async () => {
+    const { send } = metrics({
+      config: {
+        get(path: string | string[]) {
+          return get(this, path);
+        },
+        uuid: 'test',
+        environment: 'dev',
+        info: {
+          strapi: '0.0.0',
+        },
+      },
+      server: {
+        use() {},
+      },
+      dirs: {
+        app: {
+          root: process.cwd(),
+        },
+      },
+      requestContext: {
+        get: jest.fn(() => ({})),
+      },
+      cron: {
+        add: jest.fn(),
+      },
+      fetch,
+    } as any);
+
+    await send('didUseMcpServer');
+    await send('didUseMcpServer');
+    await send('didStartMcpServer');
+    await send('didStartMcpServer');
+
+    expect(fetch).toHaveBeenCalledTimes(2);
+
+    fetch.mockClear();
+  });
+
   test('Does not include EE fields when absent', () => {
     const { send } = metrics({
       config: {
         get(path: string | string[]) {
-          return get(path, this);
+          return get(this, path);
         },
         uuid: 'test',
         environment: 'dev',

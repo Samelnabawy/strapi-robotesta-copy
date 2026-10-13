@@ -10,16 +10,13 @@ import { Page } from '../../../../components/PageHelpers';
 import { useAppInfo } from '../../../../features/AppInfo';
 import { useConfiguration } from '../../../../features/Configuration';
 import { useTracking } from '../../../../features/Tracking';
-import { useEnterprise } from '../../../../hooks/useEnterprise';
-import { useFetchClient } from '../../../../hooks/useFetchClient';
 import { useRBAC } from '../../../../hooks/useRBAC';
 import { selectAdminPermissions } from '../../../../selectors';
 
 import { LogoInput, LogoInputProps } from './components/LogoInput';
+import { PlanCard } from './components/PlanCard';
+import { SupportCard } from './components/SupportCard';
 import { DIMENSION, SIZE } from './utils/constants';
-
-const AdminSeatInfoCE = () => null;
-const AIUageDataCE = () => null;
 
 /* -------------------------------------------------------------------------------------------------
  * ApplicationInfoPage
@@ -28,12 +25,10 @@ const AIUageDataCE = () => null;
 const ApplicationInfoPage = () => {
   const { trackUsage } = useTracking();
   const { formatMessage } = useIntl();
-  const { get } = useFetchClient();
   const { logos: serverLogos, updateProjectSettings } = useConfiguration('ApplicationInfoPage');
   const [logos, setLogos] = React.useState({ menu: serverLogos.menu, auth: serverLogos.auth });
   const { settings } = useSelector(selectAdminPermissions);
 
-  const communityEdition = useAppInfo('ApplicationInfoPage', (state) => state.communityEdition);
   const latestStrapiReleaseTag = useAppInfo(
     'ApplicationInfoPage',
     (state) => state.latestStrapiReleaseTag
@@ -41,29 +36,6 @@ const ApplicationInfoPage = () => {
   const nodeVersion = useAppInfo('ApplicationInfoPage', (state) => state.nodeVersion);
   const shouldUpdateStrapi = useAppInfo('ApplicationInfoPage', (state) => state.shouldUpdateStrapi);
   const strapiVersion = useAppInfo('ApplicationInfoPage', (state) => state.strapiVersion);
-
-  const AdminSeatInfo = useEnterprise(
-    AdminSeatInfoCE,
-    async () =>
-      (
-        await import(
-          '../../../../../../ee/admin/src/pages/SettingsPage/pages/ApplicationInfoPage/components/AdminSeatInfo'
-        )
-      ).AdminSeatInfoEE
-  );
-  const isAiEnabled = window.strapi.ai?.enabled !== false;
-  const AIUsageData = useEnterprise(
-    AIUageDataCE,
-    async () =>
-      (
-        await import(
-          '../../../../../../ee/admin/src/pages/SettingsPage/pages/ApplicationInfoPage/components/AIUsage'
-        )
-      ).AIUsage,
-    {
-      enabled: isAiEnabled,
-    }
-  );
 
   const {
     allowedActions: { canRead, canUpdate },
@@ -105,15 +77,6 @@ const ApplicationInfoPage = () => {
       auth: serverLogos.auth,
     });
   }, [serverLogos]);
-
-  // block rendering until the EE component is fully loaded
-  if (!AdminSeatInfo) {
-    return null;
-  }
-
-  if (!AIUsageData) {
-    return null;
-  }
 
   const isSaveDisabled =
     logos.auth.custom === serverLogos.auth.custom && logos.menu.custom === serverLogos.menu.custom;
@@ -185,6 +148,8 @@ const ApplicationInfoPage = () => {
                         <Link
                           href={`https://github.com/strapi/strapi/releases/tag/${latestStrapiReleaseTag}`}
                           endIcon={<ExternalLink />}
+                          target="_blank"
+                          rel="noopener noreferrer"
                         >
                           {formatMessage({
                             id: 'Settings.application.link-upgrade',
@@ -197,43 +162,15 @@ const ApplicationInfoPage = () => {
                   <Grid.Item col={6} xs={12} direction="column" alignItems="start">
                     <Typography variant="sigma" textColor="neutral600" tag="dt">
                       {formatMessage({
-                        id: 'Settings.application.edition-title',
-                        defaultMessage: 'current edition',
-                      })}
-                    </Typography>
-                    <Flex gap={3} direction="column" alignItems="start" tag="dd">
-                      <Typography>
-                        {formatMessage(
-                          {
-                            id: 'Settings.application.ee-or-ce',
-                            defaultMessage:
-                              '{communityEdition, select, true {Community Edition} other {Enterprise Edition}}',
-                          },
-                          { communityEdition }
-                        )}
-                      </Typography>
-                      <Link href="https://strapi.io/pricing-self-hosted" endIcon={<ExternalLink />}>
-                        {formatMessage({
-                          id: 'Settings.application.link-pricing',
-                          defaultMessage: 'See all pricing plans',
-                        })}
-                      </Link>
-                    </Flex>
-                  </Grid.Item>
-
-                  <Grid.Item col={6} xs={12} direction="column" alignItems="start">
-                    <Typography variant="sigma" textColor="neutral600" tag="dt">
-                      {formatMessage({
                         id: 'Settings.application.node-version',
                         defaultMessage: 'node version',
                       })}
                     </Typography>
                     <Typography tag="dd">{nodeVersion}</Typography>
                   </Grid.Item>
-                  <AdminSeatInfo />
-                  <AIUsageData />
                 </Grid.Root>
               </Flex>
+              <PlanCard />
               {canRead && (
                 <Box
                   hasRadius
@@ -296,6 +233,7 @@ const ApplicationInfoPage = () => {
                   </Grid.Root>
                 </Box>
               )}
+              <SupportCard />
             </Flex>
           </Layouts.Content>
         </form>

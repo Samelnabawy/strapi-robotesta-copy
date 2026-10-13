@@ -15,7 +15,6 @@ import {
   Tbody,
   Td,
   Tooltip,
-  IconButton,
   Thead,
   Tr,
   RawTrProps,
@@ -33,7 +32,7 @@ import { useIntl } from 'react-intl';
 import { styled } from 'styled-components';
 
 import { useControllableState } from '../hooks/useControllableState';
-import { useQueryParams } from '../hooks/useQueryParams';
+import { useQueryParams, withEncodedUserParams } from '../hooks/useQueryParams';
 
 import { createContext } from './Context';
 
@@ -43,7 +42,6 @@ import { createContext } from './Context';
 
 interface BaseRow {
   id: string | number;
-  [key: string]: any;
 }
 
 interface TableHeader<TData = object, THeader = object> {
@@ -57,8 +55,10 @@ interface TableHeader<TData = object, THeader = object> {
   sortable?: boolean;
 }
 
-interface TableContextValue<TRow extends BaseRow, THeader extends TableHeader<TRow, THeader>>
-  extends Pick<TableProps, 'footer'> {
+interface TableContextValue<
+  TRow extends BaseRow,
+  THeader extends TableHeader<TRow, THeader>,
+> extends Pick<TableProps, 'footer'> {
   colCount: number;
   hasHeaderCheckbox: boolean;
   headers: THeader[];
@@ -70,15 +70,27 @@ interface TableContextValue<TRow extends BaseRow, THeader extends TableHeader<TR
   selectRow: (row: TRow | TRow[]) => void;
 }
 
-const [TableProvider, useTable] = createContext<TableContextValue<any, any>>('Table');
+type DefaultTableHeader = TableHeader<BaseRow, object>;
+type DefaultTableContextValue = TableContextValue<BaseRow, DefaultTableHeader>;
 
-interface RootProps<TRow extends BaseRow, THeader extends TableHeader<TRow, THeader>>
-  extends Partial<
-    Pick<
-      TableContextValue<TRow, THeader>,
-      'footer' | 'headers' | 'isLoading' | 'rows' | 'selectedRows'
-    >
-  > {
+const [TableProvider, useTable] = createContext<DefaultTableContextValue>('Table');
+
+const GenericTableProvider = TableProvider as <
+  TRow extends BaseRow,
+  THeader extends TableHeader<TRow, THeader>,
+>(
+  props: TableContextValue<TRow, THeader> & { children?: React.ReactNode }
+) => React.ReactElement;
+
+interface RootProps<
+  TRow extends BaseRow,
+  THeader extends TableHeader<TRow, THeader>,
+> extends Partial<
+  Pick<
+    TableContextValue<TRow, THeader>,
+    'footer' | 'headers' | 'isLoading' | 'rows' | 'selectedRows'
+  >
+> {
   children?: React.ReactNode;
   defaultSelectedRows?: TRow[];
   onSelectedRowsChange?: (selectedRows: TRow[]) => void;
@@ -120,7 +132,7 @@ const Root = <TRow extends BaseRow, THeader extends TableHeader<TRow, THeader>>(
   };
 
   return (
-    <TableProvider
+    <GenericTableProvider
       colCount={colCount}
       hasHeaderCheckbox={hasHeaderCheckbox}
       setHasHeaderCheckbox={setHasHeaderCheckbox}
@@ -133,7 +145,7 @@ const Root = <TRow extends BaseRow, THeader extends TableHeader<TRow, THeader>>(
       selectRow={selectRow}
     >
       {children}
-    </TableProvider>
+    </GenericTableProvider>
   );
 };
 
@@ -174,7 +186,11 @@ const Head = ({ children }: Table.HeadProps) => {
  * be passed to your data-fetching function.
  */
 const HeaderCell = <TData, THead>({ name, label, sortable }: TableHeader<TData, THead>) => {
-  const [{ query }, setQuery] = useQueryParams<{ sort?: `${string}:${'ASC' | 'DESC'}` }>();
+  const [{ query }, setQuery] = useQueryParams<{
+    sort?: `${string}:${'ASC' | 'DESC'}`;
+    filters?: unknown;
+    _q?: unknown;
+  }>();
   const sort = query?.sort ?? '';
   const [sortBy, sortOrder] = sort.split(':');
   const { formatMessage } = useIntl();
@@ -191,9 +207,9 @@ const HeaderCell = <TData, THead>({ name, label, sortable }: TableHeader<TData, 
   const handleClickSort = () => {
     if (sortable) {
       setQuery(
-        {
+        withEncodedUserParams(query, {
           sort: `${name}:${isSorted && sortOrder === 'ASC' ? 'DESC' : 'ASC'}`,
-        },
+        }),
         'push',
         true
       );
@@ -412,7 +428,11 @@ const CheckboxCell = ({ id, ...props }: Table.CheckboxCellProps) => {
   const { formatMessage } = useIntl();
 
   const handleSelectRow = () => {
-    selectRow(rows.find((row) => row.id === id));
+    const row = rows.find((row) => row.id === id);
+
+    if (row !== undefined) {
+      selectRow(row);
+    }
   };
 
   const isChecked = selectedRows.findIndex((row) => row.id === id) > -1;
