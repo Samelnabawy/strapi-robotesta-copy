@@ -1,6 +1,7 @@
 import crypto from 'crypto';
-import { errors } from '@strapi/utils';
-import { omit, uniq } from 'lodash/fp';
+import { errors, emitAudit } from '@strapi/utils';
+import { omit } from 'lodash';
+
 import type { AdminApiToken, ContentApiApiToken } from '../../../../shared/contracts/api-token';
 import constants from '../constants';
 import {
@@ -19,6 +20,13 @@ import {
   enforceAdminPermissionsCeiling,
 } from '../api-token';
 import encryptionService from '../encryption';
+
+jest.mock('@strapi/utils', () => ({
+  ...jest.requireActual('@strapi/utils'),
+  emitAudit: jest.fn(() => Promise.resolve()),
+}));
+
+const emitAuditMock = emitAudit as jest.Mock;
 
 const getActionProvider = (actions = []) => {
   return {
@@ -97,6 +105,10 @@ describe('API Token', () => {
     jest.clearAllMocks();
   });
 
+  beforeEach(() => {
+    emitAuditMock.mockClear();
+  });
+
   describe('create', () => {
     test('Creates a new read-only token', async () => {
       const create = jest.fn(({ data }) => Promise.resolve(data));
@@ -139,6 +151,19 @@ describe('API Token', () => {
         expiresAt: null,
         lifespan: null,
       });
+
+      expect(emitAuditMock).toHaveBeenCalledTimes(1);
+      const [, event, payload] = emitAuditMock.mock.calls[0];
+      expect(event).toBe('token.create');
+      expect(payload).toMatchObject({
+        kind: 'content-api',
+        name: attributes.name,
+        description: attributes.description,
+        type: 'read-only',
+      });
+      expect(payload).not.toHaveProperty('permissions');
+      expect(JSON.stringify(payload)).not.toContain(mockedApiToken.hexedString);
+      expect(JSON.stringify(payload)).not.toMatch(/accessKey|encryptedKey/);
     });
 
     test('Creates a new token with lifespan', async () => {
@@ -229,7 +254,7 @@ describe('API Token', () => {
         id: 1,
       };
 
-      const findOne = jest.fn().mockResolvedValue(omit('permissions', createTokenResult));
+      const findOne = jest.fn().mockResolvedValue(omit(createTokenResult, 'permissions'));
       const create = jest.fn().mockResolvedValue(createTokenResult);
       const load = jest.fn().mockResolvedValueOnce(
         Promise.resolve(
@@ -267,7 +292,7 @@ describe('API Token', () => {
       expect(create).toHaveBeenNthCalledWith(1, {
         select: expect.arrayContaining([expect.any(String)]),
         data: {
-          ...omit('permissions', attributes),
+          ...omit(attributes, 'permissions'),
           accessKey: hash(mockedApiToken.hexedString),
           encryptedKey: expect.any(String),
           adminUserOwner: null,
@@ -289,7 +314,7 @@ describe('API Token', () => {
       });
 
       expect(res).toEqual({
-        ...omit('adminUserOwner', createTokenResult),
+        ...omit(createTokenResult, 'adminUserOwner'),
         accessKey: mockedApiToken.hexedString,
         expiresAt: null,
         lifespan: null,
@@ -314,7 +339,7 @@ describe('API Token', () => {
         id: 1,
       };
 
-      const findOne = jest.fn().mockResolvedValue(omit('permissions', createTokenResult));
+      const findOne = jest.fn().mockResolvedValue(omit(createTokenResult, 'permissions'));
       const create = jest.fn().mockResolvedValue(createTokenResult);
       const load = jest.fn().mockResolvedValueOnce(
         Promise.resolve(
@@ -353,7 +378,7 @@ describe('API Token', () => {
       expect(create).toHaveBeenNthCalledWith(1, {
         select: expect.arrayContaining([expect.any(String)]),
         data: {
-          ...omit('permissions', attributes),
+          ...omit(attributes, 'permissions'),
           accessKey: hash(mockedApiToken.hexedString),
           encryptedKey: expect.any(String),
           adminUserOwner: null,
@@ -364,7 +389,7 @@ describe('API Token', () => {
       });
 
       expect(res).toEqual({
-        ...omit('adminUserOwner', createTokenResult),
+        ...omit(createTokenResult, 'adminUserOwner'),
         accessKey: mockedApiToken.hexedString,
         expiresAt: null,
         lifespan: null,
@@ -389,11 +414,11 @@ describe('API Token', () => {
         id: 1,
       };
 
-      const findOne = jest.fn().mockResolvedValue(omit('permissions', createTokenResult));
+      const findOne = jest.fn().mockResolvedValue(omit(createTokenResult, 'permissions'));
       const create = jest.fn().mockResolvedValue(createTokenResult);
       const load = jest.fn().mockResolvedValueOnce(
         Promise.resolve(
-          uniq(attributes.permissions).map((p: any) => {
+          [...new Set(attributes.permissions)].map((p: any) => {
             return {
               action: p,
             };
@@ -439,7 +464,7 @@ describe('API Token', () => {
       const create = jest.fn().mockResolvedValue(createTokenResult);
       const load = jest.fn().mockResolvedValueOnce(
         Promise.resolve(
-          uniq(attributes.permissions).map((p: any) => {
+          [...new Set(attributes.permissions)].map((p: any) => {
             return {
               action: p,
             };
@@ -800,6 +825,56 @@ describe('API Token', () => {
 
       expect(res[0].adminUserOwner).toEqual(adminTokenOwnerDto);
     });
+
+    test('Does not throw when an admin token has adminUserOwner: null (orphaned row)', async () => {
+      const orphanedToken = {
+        id: 1,
+        kind: 'admin',
+        name: 'orphaned-admin-token',
+        adminPermissions: [],
+        adminUserOwner: null,
+      };
+      const findMany = jest.fn().mockResolvedValue([orphanedToken]);
+      const superAdmin = { id: 1, roles: [{ code: 'strapi-super-admin' }] } as any;
+
+      setupStrapiMock({
+        db: {
+          query() {
+            return { findMany };
+          },
+        },
+      });
+
+      const res = await list(superAdmin);
+
+      expect(res).toHaveLength(1);
+      expect((res[0] as any).adminUserOwner).toBeNull();
+    });
+
+    test('Does not throw when an admin token has adminUserOwner: undefined (orphaned row)', async () => {
+      const orphanedToken = {
+        id: 2,
+        kind: 'admin',
+        name: 'orphaned-admin-token-2',
+        adminPermissions: [],
+        adminUserOwner: undefined,
+      };
+      const findMany = jest.fn().mockResolvedValue([orphanedToken]);
+      const superAdmin = { id: 1, roles: [{ code: 'strapi-super-admin' }] } as any;
+
+      setupStrapiMock({
+        db: {
+          query() {
+            return { findMany };
+          },
+        },
+      });
+
+      const res = await list(superAdmin);
+
+      expect(res).toHaveLength(1);
+      expect((res[0] as any).adminUserOwner).toBeNull();
+    });
   });
 
   describe('revoke', () => {
@@ -834,12 +909,23 @@ describe('API Token', () => {
         select: ['id'],
         populate: ['adminPermissions'],
       });
+      expect(emitAuditMock).toHaveBeenCalledWith(
+        { strapi: global.strapi },
+        'token.delete',
+        expect.objectContaining({ tokenId: token.id, name: token.name, kind: 'content-api' })
+      );
       expect(mockedDelete).toHaveBeenCalledWith({
         select: expect.arrayContaining([expect.any(String)]),
         where: { id: token.id },
         populate: ['permissions', 'adminPermissions', 'adminUserOwner'],
       });
-      expect(res).toEqual(token);
+      expect(res).toMatchObject({
+        id: token.id,
+        name: token.name,
+        description: token.description,
+        type: token.type,
+        kind: 'content-api',
+      });
     });
 
     test('It returns `null` if the resource does not exist', async () => {
@@ -931,6 +1017,120 @@ describe('API Token', () => {
         throw new Error('Expected admin token response');
       }
       expect(res.adminUserOwner).toEqual(adminTokenOwnerDto);
+    });
+
+    test('Normalises kind: null to content-api in the returned DTO', async () => {
+      const mockedFindOne = jest.fn().mockResolvedValue({ id: 1, adminPermissions: [] });
+      const mockedDelete = jest.fn().mockResolvedValue({
+        id: 1,
+        kind: null,
+        permissions: [{ action: 'api::foo.find' }],
+        adminPermissions: [],
+        adminUserOwner: null,
+      });
+
+      global.strapi = {
+        db: {
+          query() {
+            return { findOne: mockedFindOne, delete: mockedDelete };
+          },
+        },
+        admin: {
+          services: {
+            permission: { deleteByIds: jest.fn() },
+          },
+        },
+      } as any;
+
+      const res = await revoke(1);
+
+      expect(res).not.toBeNull();
+      expect((res as any).kind).toBe('content-api');
+    });
+
+    test('Returns kind: content-api for a regular content-api token', async () => {
+      const mockedFindOne = jest.fn().mockResolvedValue({ id: 2, adminPermissions: [] });
+      const mockedDelete = jest.fn().mockResolvedValue({
+        id: 2,
+        kind: 'content-api',
+        permissions: [{ action: 'api::foo.find' }],
+        adminPermissions: [],
+        adminUserOwner: null,
+      });
+
+      global.strapi = {
+        db: {
+          query() {
+            return { findOne: mockedFindOne, delete: mockedDelete };
+          },
+        },
+        admin: {
+          services: {
+            permission: { deleteByIds: jest.fn() },
+          },
+        },
+      } as any;
+
+      const res = await revoke(2);
+
+      expect((res as any).kind).toBe('content-api');
+    });
+
+    test('Content-api revoke response does not include adminPermissions or adminUserOwner', async () => {
+      const mockedFindOne = jest.fn().mockResolvedValue({ id: 3, adminPermissions: [] });
+      const mockedDelete = jest.fn().mockResolvedValue({
+        id: 3,
+        kind: 'content-api',
+        permissions: [{ action: 'api::foo.find' }],
+        adminPermissions: [],
+        adminUserOwner: null,
+      });
+
+      global.strapi = {
+        db: {
+          query() {
+            return { findOne: mockedFindOne, delete: mockedDelete };
+          },
+        },
+        admin: {
+          services: {
+            permission: { deleteByIds: jest.fn() },
+          },
+        },
+      } as any;
+
+      const res = await revoke(3);
+
+      expect('adminPermissions' in (res as object)).toBe(false);
+      expect('adminUserOwner' in (res as object)).toBe(false);
+    });
+
+    test('Flattens permissions to an array of strings for content-api tokens', async () => {
+      const mockedFindOne = jest.fn().mockResolvedValue({ id: 4, adminPermissions: [] });
+      const mockedDelete = jest.fn().mockResolvedValue({
+        id: 4,
+        kind: 'content-api',
+        permissions: [{ action: 'api::foo.find' }, { action: 'api::foo.create' }],
+        adminPermissions: [],
+        adminUserOwner: null,
+      });
+
+      global.strapi = {
+        db: {
+          query() {
+            return { findOne: mockedFindOne, delete: mockedDelete };
+          },
+        },
+        admin: {
+          services: {
+            permission: { deleteByIds: jest.fn() },
+          },
+        },
+      } as any;
+
+      const res = await revoke(4);
+
+      expect((res as any).permissions).toEqual(['api::foo.find', 'api::foo.create']);
     });
   });
 
@@ -1200,7 +1400,9 @@ describe('API Token', () => {
 
   describe('regenerate', () => {
     test('It regenerates the accessKey', async () => {
-      const update = jest.fn(({ data }) => Promise.resolve(data));
+      const update = jest.fn(({ data }) =>
+        Promise.resolve({ id: 1, name: 'api-token_tests-name', ...data })
+      );
 
       setupStrapiMock({
         db: {
@@ -1214,16 +1416,26 @@ describe('API Token', () => {
 
       expect(update).toHaveBeenCalledWith({
         where: { id },
-        select: ['id', 'accessKey'],
+        select: ['id', 'name', 'accessKey', 'kind'],
+        populate: { adminUserOwner: { select: ['id'] } },
         data: {
           accessKey: hash(mockedApiToken.hexedString),
           encryptedKey: expect.any(String),
         },
       });
-      expect(res).toEqual({
+      expect(res).toMatchObject({
         accessKey: mockedApiToken.hexedString,
         encryptedKey: expect.any(String),
+        kind: 'content-api',
       });
+      expect(emitAuditMock).toHaveBeenCalledWith(
+        { strapi: global.strapi },
+        'token.regenerate',
+        expect.objectContaining({ tokenId: id, kind: 'content-api' })
+      );
+      expect(JSON.stringify(emitAuditMock.mock.calls[0][2])).not.toContain(
+        mockedApiToken.hexedString
+      );
     });
 
     test('It throws a NotFound if the id is not found', async () => {
@@ -1244,12 +1456,77 @@ describe('API Token', () => {
 
       expect(update).toHaveBeenCalledWith({
         where: { id },
-        select: ['id', 'accessKey'],
+        select: ['id', 'name', 'accessKey', 'kind'],
+        populate: { adminUserOwner: { select: ['id'] } },
         data: {
           accessKey: hash(mockedApiToken.hexedString),
           encryptedKey: expect.any(String),
         },
       });
+    });
+
+    test('Return value includes kind from the DB row', async () => {
+      const update = jest.fn().mockResolvedValue({ id: 1, accessKey: 'hash', kind: 'content-api' });
+
+      setupStrapiMock({
+        db: {
+          query() {
+            return { update };
+          },
+        },
+      });
+
+      const res = await regenerate(1);
+
+      expect((res as any).kind).toBe('content-api');
+    });
+
+    test('Records the owner id of an admin token and strips it from the response', async () => {
+      const update = jest.fn().mockResolvedValue({
+        id: 4,
+        name: 'bot',
+        accessKey: 'hash',
+        kind: 'admin',
+        adminUserOwner: { id: 7 },
+      });
+
+      setupStrapiMock({
+        db: {
+          query() {
+            return { update };
+          },
+        },
+      });
+
+      const res = await regenerate(4);
+
+      expect(res).not.toHaveProperty('adminUserOwner');
+      expect(emitAuditMock).toHaveBeenCalledWith({ strapi: global.strapi }, 'token.regenerate', {
+        tokenId: 4,
+        name: 'bot',
+        kind: 'admin',
+        adminUserOwner: 7,
+      });
+    });
+
+    test('Selects kind in the DB query', async () => {
+      const update = jest.fn().mockResolvedValue({ id: 1, accessKey: 'hash', kind: 'content-api' });
+
+      setupStrapiMock({
+        db: {
+          query() {
+            return { update };
+          },
+        },
+      });
+
+      await regenerate(1);
+
+      expect(update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          select: expect.arrayContaining(['kind']),
+        })
+      );
     });
   });
 
@@ -1301,9 +1578,137 @@ describe('API Token', () => {
       expect(update).toHaveBeenCalledWith({
         select: expect.arrayContaining([expect.any(String)]),
         where: { id },
-        data: attributes,
+        data: {
+          name: attributes.name,
+          description: attributes.description,
+          type: attributes.type,
+        },
       });
       expect(res).toEqual(attributes);
+      expect(emitAuditMock).toHaveBeenCalledWith(
+        { strapi: global.strapi },
+        'token.update',
+        expect.objectContaining({
+          tokenId: id,
+          kind: 'content-api',
+          changes: { name: { before: token.name, after: attributes.name } },
+        })
+      );
+    });
+
+    test('Does not emit token.update when nothing changed', async () => {
+      const token = {
+        id: 1,
+        kind: 'content-api',
+        name: 'api-token_tests-name',
+        description: 'api-token_tests-description',
+        type: 'read-only',
+      };
+
+      global.strapi = {
+        db: {
+          query() {
+            return {
+              update: jest.fn(({ data }) => Promise.resolve({ ...token, ...data })),
+              findOne: jest.fn().mockResolvedValue(token),
+              delete: jest.fn(),
+              load: jest.fn().mockResolvedValue([]),
+            };
+          },
+        },
+        config: { get: jest.fn(() => '') },
+      } as any;
+
+      await apiTokenUpdate(1, {
+        name: token.name,
+        description: token.description,
+        type: 'read-only',
+      } as any);
+
+      expect(emitAuditMock).not.toHaveBeenCalled();
+    });
+
+    // The guard validates the request body only. The stored permissions, populated for the
+    // audit diff, must not stand in for a missing `permissions` field.
+    const mockUpdateOf = (token: Record<string, unknown>, extra: Record<string, unknown> = {}) => {
+      const update = jest.fn(({ data }) => Promise.resolve({ ...token, ...data }));
+      const deleteFn = jest.fn();
+
+      global.strapi = {
+        ...getActionProvider(['valid-permission-A'] as any),
+        db: {
+          query() {
+            return {
+              update,
+              findOne: jest.fn().mockResolvedValue(token),
+              delete: deleteFn,
+              load: jest.fn().mockResolvedValue([]),
+              ...extra,
+            };
+          },
+        },
+        config: { get: jest.fn(() => '') },
+      } as any;
+
+      return { update, deleteFn };
+    };
+
+    test('Rejects switching to custom without permissions in the body', async () => {
+      const { update } = mockUpdateOf({
+        id: 1,
+        kind: 'content-api',
+        name: 'api-token_tests-name',
+        description: 'api-token_tests-description',
+        type: 'read-only',
+        permissions: [],
+      });
+
+      await expect(apiTokenUpdate(1, { type: 'custom' } as any)).rejects.toThrow(
+        'Missing permissions attribute for custom token'
+      );
+      expect(update).not.toHaveBeenCalled();
+    });
+
+    test('Switches a custom token to read-only with permissions: null (the admin UI body)', async () => {
+      const { deleteFn } = mockUpdateOf({
+        id: 1,
+        kind: 'content-api',
+        name: 'api-token_tests-name',
+        description: 'api-token_tests-description',
+        type: 'custom',
+        permissions: [{ action: 'valid-permission-A' }],
+      });
+
+      const res = await apiTokenUpdate(1, { type: 'read-only', permissions: null } as any);
+
+      expect(deleteFn).toHaveBeenCalledWith({ where: { token: 1 } });
+      expect(res).toMatchObject({ type: 'read-only', permissions: [] });
+      expect(emitAuditMock).toHaveBeenCalledWith(
+        { strapi: global.strapi },
+        'token.update',
+        expect.objectContaining({
+          changes: {
+            type: { before: 'custom', after: 'read-only' },
+            permissions: { before: ['valid-permission-A'], after: [] },
+          },
+        })
+      );
+    });
+
+    test('Rejects permissions: null on a custom token', async () => {
+      const { update } = mockUpdateOf({
+        id: 1,
+        kind: 'content-api',
+        name: 'api-token_tests-name',
+        description: 'api-token_tests-description',
+        type: 'custom',
+        permissions: [{ action: 'valid-permission-A' }],
+      });
+
+      await expect(apiTokenUpdate(1, { permissions: null } as any)).rejects.toThrow(
+        'Missing permissions attribute for custom token'
+      );
+      expect(update).not.toHaveBeenCalled();
     });
 
     test('Updates permissions field of a custom token with unknown permissions', async () => {
@@ -1322,7 +1727,7 @@ describe('API Token', () => {
         permissions: ['valid-permission-A', 'unknown-permission'],
       } as any;
 
-      const findOne = jest.fn().mockResolvedValue(omit('permissions', originalToken));
+      const findOne = jest.fn().mockResolvedValue(omit(originalToken, 'permissions'));
       const update = jest.fn(({ data }) => Promise.resolve(data));
       const deleteFn = jest.fn();
       const create = jest.fn();
@@ -1374,7 +1779,7 @@ describe('API Token', () => {
       } as any;
 
       const update = jest.fn(({ data }) => Promise.resolve(data));
-      const findOne = jest.fn().mockResolvedValue(omit('permissions', originalToken));
+      const findOne = jest.fn().mockResolvedValue(omit(originalToken, 'permissions'));
       const deleteFn = jest.fn();
       const create = jest.fn();
       const load = jest
@@ -1412,7 +1817,10 @@ describe('API Token', () => {
       expect(update).toHaveBeenCalledWith({
         select: expect.arrayContaining([expect.any(String)]),
         where: { id },
-        data: omit(['permissions'], updatedAttributes),
+        data: {
+          name: updatedAttributes.name,
+          type: updatedAttributes.type,
+        },
       });
 
       expect(res).toEqual({
@@ -1448,7 +1856,7 @@ describe('API Token', () => {
       } as any;
 
       const update = jest.fn(({ data }) => Promise.resolve(data));
-      const findOne = jest.fn().mockResolvedValue(omit('permissions', originalToken));
+      const findOne = jest.fn().mockResolvedValue(omit(originalToken, 'permissions'));
       const deleteFn = jest.fn();
       const create = jest.fn();
       const load = jest
@@ -1536,7 +1944,11 @@ describe('API Token', () => {
       expect(update).toHaveBeenCalledWith({
         select: expect.arrayContaining([expect.any(String)]),
         where: { id },
-        data: omit(['permissions'], updatedAttributes),
+        data: {
+          name: updatedAttributes.name,
+          description: updatedAttributes.description,
+          type: updatedAttributes.type,
+        },
       });
 
       expect(res).toEqual(updatedAttributes);
@@ -1565,6 +1977,35 @@ describe('API Token', () => {
       await expect(
         apiTokenUpdate(1, { kind: 'admin', name: 'api-token_tests-name' } as any)
       ).rejects.toThrow('kind is immutable after creation');
+    });
+
+    test('Does not throw when a client echoes back kind: content-api for a null-kind legacy token', async () => {
+      const originalToken = {
+        id: 1,
+        kind: null,
+        name: 'api-token_tests-name',
+        description: 'api-token_tests-description',
+        type: 'read-only',
+      };
+
+      const findOne = jest.fn().mockResolvedValue(originalToken);
+      const update = jest.fn(({ data }) => Promise.resolve({ ...originalToken, ...data }));
+      const deleteFn = jest.fn(() => Promise.resolve());
+      const load = jest.fn().mockResolvedValueOnce([]);
+
+      global.strapi = {
+        db: {
+          query() {
+            return { findOne, update, delete: deleteFn, load };
+          },
+        },
+        config: { get: jest.fn(() => '') },
+      } as any;
+
+      // Client read the token via GET (received kind: 'content-api') and PUTs it back as-is
+      await expect(
+        apiTokenUpdate(1, { kind: 'content-api', name: 'api-token_tests-name' } as any)
+      ).resolves.not.toThrow();
     });
 
     test('Throws when setting admin fields on a content API token update', async () => {
@@ -1752,6 +2193,101 @@ describe('API Token', () => {
         throw new Error('Expected admin token response');
       }
       expect(res.adminUserOwner).toEqual(adminTokenOwnerDto);
+    });
+
+    test('Updates a legacy token with null kind without throwing', async () => {
+      const id = 1;
+
+      const originalToken = {
+        id,
+        kind: null,
+        name: 'api-token_tests-name',
+        description: 'api-token_tests-description',
+        type: 'read-only',
+      };
+
+      const updatedAttributes = {
+        name: 'api-token_tests-updated-name',
+        description: 'api-token_tests-description',
+        type: 'read-only',
+      } as any;
+
+      const findOne = jest.fn().mockResolvedValue(originalToken);
+      const update = jest.fn(({ data }) => Promise.resolve({ ...originalToken, ...data }));
+      const deleteFn = jest.fn(() => Promise.resolve());
+      const load = jest.fn().mockResolvedValueOnce([]);
+
+      global.strapi = {
+        db: {
+          query() {
+            return { findOne, update, delete: deleteFn, load };
+          },
+        },
+        config: { get: jest.fn(() => '') },
+      } as any;
+
+      const res = await apiTokenUpdate(id, updatedAttributes);
+
+      expect(update).toHaveBeenCalledWith({
+        select: expect.arrayContaining([expect.any(String)]),
+        where: { id },
+        data: {
+          name: updatedAttributes.name,
+          description: updatedAttributes.description,
+          type: updatedAttributes.type,
+          // null kind migrated to 'content-api' on first write
+          kind: 'content-api',
+        },
+      });
+      expect(res).toMatchObject({
+        name: 'api-token_tests-updated-name',
+        type: 'read-only',
+        // null kind must be normalized to 'content-api' in the returned DTO
+        kind: 'content-api',
+        permissions: [],
+      });
+      // Must NOT contain adminUserOwner — this is a content-api shape
+      expect((res as any).adminUserOwner).toBeUndefined();
+    });
+
+    test('Drops lifespan and expiresAt from the DB write — both are immutable after creation', async () => {
+      const id = 1;
+
+      const originalToken = {
+        id,
+        kind: 'content-api',
+        name: 'api-token_tests-name',
+        description: 'api-token_tests-description',
+        type: 'read-only',
+        lifespan: null,
+        expiresAt: null,
+      };
+
+      const findOne = jest.fn().mockResolvedValue(originalToken);
+      const update = jest.fn(({ data }) => Promise.resolve({ ...originalToken, ...data }));
+      const deleteFn = jest.fn(() => Promise.resolve());
+      const load = jest.fn().mockResolvedValueOnce([]);
+
+      global.strapi = {
+        db: {
+          query() {
+            return { findOne, update, delete: deleteFn, load };
+          },
+        },
+        config: { get: jest.fn(() => '') },
+      } as any;
+
+      await apiTokenUpdate(id, {
+        name: 'api-token_tests-updated-name',
+        lifespan: constants.API_TOKEN_LIFESPANS.DAYS_7,
+        expiresAt: Date.now() + 999999,
+      } as any);
+
+      const [[{ data }]] = update.mock.calls;
+
+      expect(data.name).toBe('api-token_tests-updated-name');
+      expect('lifespan' in data).toBe(false);
+      expect('expiresAt' in data).toBe(false);
     });
   });
 

@@ -33,6 +33,11 @@ import { Initializer } from './Initializer';
 import type { ComponentInputProps } from './Input';
 import type { Schema } from '@strapi/types';
 
+const DEFAULT_MAIN_FIELD: NonNullable<ComponentProps['mainField']> = {
+  name: 'id',
+  type: 'integer',
+};
+
 /* -------------------------------------------------------------------------------------------------
  * RepeatableComponent
  * -----------------------------------------------------------------------------------------------*/
@@ -55,7 +60,7 @@ const RepeatableComponent = ({
   const components = currentDocument.components;
 
   const {
-    value = [],
+    value: rawValue,
     error,
     rawError,
   } = useField<Schema.Attribute.ComponentValue<`${string}.${string}`, true>>(name);
@@ -63,6 +68,7 @@ const RepeatableComponent = ({
   const moveFieldRow = useForm('RepeatableComponent', (state) => state.moveFieldRow);
   const removeFieldRow = useForm('RepeatableComponent', (state) => state.removeFieldRow);
   const { max = Infinity } = attribute;
+  const value = React.useMemo(() => (Array.isArray(rawValue) ? rawValue : []), [rawValue]);
 
   const [collapseToOpen, setCollapseToOpen] = React.useState<string>('');
   const [liveText, setLiveText] = React.useState('');
@@ -108,7 +114,11 @@ const RepeatableComponent = ({
       if (getIn(value, path, undefined) !== undefined) {
         const [subpath] = path.split('.');
 
-        return getIn(value, subpath, undefined)?.__temp_key__;
+        return getIn<
+          Schema.Attribute.ComponentValue<`${string}.${string}`, true>[number] & {
+            __temp_key__?: string;
+          }
+        >(value, subpath, undefined)?.__temp_key__;
       }
     }
 
@@ -339,8 +349,10 @@ const TextButtonCustom = styled(TextButton)`
   }
 `;
 
-interface RepeatableComponentFieldsProps
-  extends Pick<RepeatableComponentProps, 'children' | 'layout'> {
+interface RepeatableComponentFieldsProps extends Pick<
+  RepeatableComponentProps,
+  'children' | 'layout'
+> {
   attributeComponent: string;
   nameWithIndex: string;
 }
@@ -351,9 +363,9 @@ const RepeatableComponentFields = React.memo(
 
     return (
       <>
-        {layout.map((row, index) => {
+        {layout.map((row) => {
           return (
-            <ResponsiveGridRoot gap={4} key={index}>
+            <ResponsiveGridRoot gap={4} key={row.map((field) => field.name).join('.')}>
               {row.map(({ size, ...field }) => {
                 /**
                  * Layouts are built from schemas so they don't understand the complete
@@ -400,7 +412,8 @@ RepeatableComponentFields.displayName = 'RepeatableComponentFields';
  * -----------------------------------------------------------------------------------------------*/
 
 interface ComponentProps
-  extends Pick<UseDragAndDropOptions, 'onGrabItem' | 'onDropItem' | 'onCancel' | 'onMoveItem'>,
+  extends
+    Pick<UseDragAndDropOptions, 'onGrabItem' | 'onDropItem' | 'onCancel' | 'onMoveItem'>,
     Pick<RepeatableComponentProps, 'mainField' | 'layout'> {
   attributeComponent: string;
   disabled?: boolean;
@@ -418,10 +431,7 @@ const Component = ({
   disabled,
   index,
   name,
-  mainField = {
-    name: 'id',
-    type: 'integer',
-  },
+  mainField = DEFAULT_MAIN_FIELD,
   layout,
   onDeleteComponent,
   renderField,
@@ -434,9 +444,10 @@ const Component = ({
   const { formatMessage } = useIntl();
   const isDesktop = useIsDesktop();
 
-  const displayValue = useForm('RepeatableComponent', (state) => {
-    return getIn(state.values, [...name.split('.'), mainField.name]);
+  const displayValue = useForm<string | undefined>('RepeatableComponent', (state) => {
+    return getIn<string>(state.values, [...name.split('.'), mainField.name]);
   });
+  const displayedValue = typeof displayValue === 'string' ? displayValue : '';
 
   const accordionRef = React.useRef<HTMLButtonElement>(null!);
 
@@ -455,7 +466,7 @@ const Component = ({
       item: {
         index,
         id: __temp_key__,
-        displayedValue: displayValue,
+        displayedValue,
       },
       onStart() {
         // Close all collapses

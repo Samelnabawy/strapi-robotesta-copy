@@ -2,7 +2,7 @@ import { type Model, type Identifiers } from '@strapi/database';
 import type { Struct, Schema } from '@strapi/types';
 import { createId } from '@paralleldrive/cuid2';
 import assert from 'node:assert';
-import _ from 'lodash/fp';
+import _ from 'lodash';
 
 /**
  * Because strapi/database models don't know about things like components or dynamic zones, we use this file to convert them
@@ -275,6 +275,7 @@ export const transformContentTypesToModels = (
   identifiers: Identifiers
 ): Model[] => {
   const models: Model[] = [];
+  const reservedAttributeNames = new Set(['document_id', identifiers.ID_COLUMN]);
 
   contentTypes.forEach((contentType) => {
     assert(contentType.collectionName, 'Content type "collectionName" is required');
@@ -290,10 +291,9 @@ export const transformContentTypesToModels = (
 
     // TODO: this needs to be combined with getReservedNames, we should not be maintaining two lists
     // Prevent user from creating a documentId attribute
-    const reservedAttributeNames = ['document_id', identifiers.ID_COLUMN];
     Object.keys(contentType.attributes || {}).forEach((attributeName) => {
       const snakeCasedAttributeName = _.snakeCase(attributeName);
-      if (reservedAttributeNames.includes(snakeCasedAttributeName)) {
+      if (reservedAttributeNames.has(snakeCasedAttributeName)) {
         throw new Error(
           `The attribute "${attributeName}" is reserved and cannot be used in a model. Please rename "${contentType.modelName}" attribute "${attributeName}" to something else.`
         );
@@ -321,7 +321,11 @@ export const transformContentTypesToModels = (
       lifecycles: contentType?.lifecycles ?? {},
     };
 
-    // Add indexes to model
+    // Document lookups: secondary btree index declared here so syncSchema owns it
+    // (instead of DDL in internal migration `5.0.0-06-add-document-id-indexes`, now a no-op).
+    // Keep the exact same name/columns schema sync already produced so existing databases
+    // see no index diff on upgrade (a rename would orphan the old index, since the schema
+    // builder's dropIndex is a silent no-op unless forceMigration is enabled).
     if (contentType.modelType === 'contentType') {
       model.indexes = [
         ...(model.indexes || []),

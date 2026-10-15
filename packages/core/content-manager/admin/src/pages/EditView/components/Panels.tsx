@@ -31,9 +31,7 @@ interface PanelDescription {
 interface PanelsItemsProps {
   panels: (PanelDescription & { id: string })[];
   setVisiblePanels:
-    | React.Dispatch<React.SetStateAction<(PanelDescription & { id: string })[]>>
-    | null
-    | undefined;
+    React.Dispatch<React.SetStateAction<(PanelDescription & { id: string })[]>> | null | undefined;
   visiblePanelsLength: number | undefined;
 }
 
@@ -164,7 +162,7 @@ interface PanelProps extends Pick<PanelDescription, 'title'> {
   children: React.ReactNode;
 }
 
-const Panel = React.forwardRef<any, PanelProps>(({ children, title }, ref) => {
+const Panel = React.forwardRef<HTMLElement, PanelProps>(({ children, title }, ref) => {
   const isDesktop = useIsDesktop();
 
   return (

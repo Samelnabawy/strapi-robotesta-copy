@@ -31,7 +31,7 @@ export interface File {
   provider?: string;
   provider_metadata?: Record<string, unknown>;
   isUrlSigned?: boolean;
-  folder?: number;
+  folder?: number | null;
   folderPath?: string;
   related?: {
     id: string | number;
@@ -49,9 +49,9 @@ export interface Folder {
   name: string;
   pathId: number;
   /**
-   * parent id
+   * parent id, or null when the folder sits at the media library root
    */
-  parent?: number;
+  parent?: number | null;
   /**
    * children ids
    */
@@ -68,8 +68,16 @@ export interface Config {
   sharp?: {
     cache?: boolean;
     concurrency?: number;
+    limitInputPixels?: number | boolean;
   };
+  /** Server-side ceiling: files processed in parallel within a single request. */
   concurrentUploadSize?: number;
+  /** Client-side parallelism: how many upload requests the admin fires at once. */
+  concurrentUploadRequests?: number;
+  security?: {
+    allowedTypes?: string[];
+    deniedTypes?: string[];
+  };
 }
 
 export interface UploadableFile extends Omit<File, 'id'> {
@@ -85,5 +93,5 @@ export type FileInfo = {
   alternativeText?: string | null;
   caption?: string | null;
   focalPoint?: FocalPoint | null;
-  folder?: number;
+  folder?: number | null;
 };

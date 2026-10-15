@@ -1,4 +1,4 @@
-import { createContext, useContext, useState } from 'react';
+import { createContext, useCallback, useContext, useMemo, useState } from 'react';
 
 import { Flex, Typography, Box, TextInput, Grid, Button, Link } from '@strapi/design-system'; // Added Link
 
@@ -44,17 +44,19 @@ export const UploadFigmaToChatProvider = ({ children }: { children: React.ReactN
   const [isFigmaUploadOpen, setIsFigmaUploadOpen] = useState(false); // Default to false
   const [submitOnFinish, setSubmitOnFinish] = useState(false);
 
-  const openFigmaUpload = (submitOnFinishParam?: boolean) => {
+  const openFigmaUpload = useCallback((submitOnFinishParam?: boolean) => {
     setIsFigmaUploadOpen(true);
     setSubmitOnFinish(submitOnFinishParam ?? false);
-  };
+  }, []);
 
-  const closeFigmaUpload = () => setIsFigmaUploadOpen(false);
+  const closeFigmaUpload = useCallback(() => setIsFigmaUploadOpen(false), []);
+  const contextValue = useMemo(
+    () => ({ isFigmaUploadOpen, submitOnFinish, openFigmaUpload, closeFigmaUpload }),
+    [isFigmaUploadOpen, submitOnFinish, openFigmaUpload, closeFigmaUpload]
+  );
 
   return (
-    <UploadFigmaContext.Provider
-      value={{ isFigmaUploadOpen, submitOnFinish, openFigmaUpload, closeFigmaUpload }}
-    >
+    <UploadFigmaContext.Provider value={contextValue}>
       {isFigmaUploadOpen && <UploadFigmaModal />}
       {children}
     </UploadFigmaContext.Provider>
@@ -277,7 +279,7 @@ export const UploadFigmaModal = () => {
 
   const { addAttachments } = useAttachments();
   const { isFigmaUploadOpen, closeFigmaUpload, submitOnFinish } = useUploadFigmaToChat();
-  const { input, setInput, setMessages, sendMessage, openChat } = useStrapiChat();
+  const { input, setInput, sendMessage, openChat } = useStrapiChat();
   const { processFigmaUrl, isLoading, error } = useFigmaUpload({
     onSuccess: (images) => {
       setFigmaImages(images);
@@ -298,7 +300,7 @@ export const UploadFigmaModal = () => {
     try {
       const urlObj = new URL(url);
       return urlObj.hostname === 'www.figma.com' || urlObj.hostname === 'figma.com';
-    } catch (e) {
+    } catch {
       return false;
     }
   };
