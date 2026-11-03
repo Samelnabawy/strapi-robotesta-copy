@@ -2,7 +2,9 @@ import type { Internal, Struct } from '@strapi/types';
 import { get, has } from 'lodash';
 
 import { formatAttributes, replaceTemporaryUIDs } from '../utils/attributes';
+import { emitSchemaEvent } from '../utils/events';
 import createBuilder from './schema-builder';
+import type { SchemaHandler } from './schema-builder/schema-handler';
 
 /**
  * Formats a component attributes
@@ -29,7 +31,10 @@ export const formatComponent = (component: any) => {
 /**
  * Creates a component and handle the nested components sent with it
  */
-export const createComponent = async ({ component, components = [] }: any) => {
+export const createComponent = async ({
+  component,
+  components = [],
+}: any): Promise<SchemaHandler> => {
   const builder = createBuilder();
 
   const uidMap = builder.createNewComponentUIDMap(components);
@@ -47,7 +52,7 @@ export const createComponent = async ({ component, components = [] }: any) => {
 
   await builder.writeFiles();
 
-  strapi.eventHub.emit('component.create', { component: newComponent });
+  await emitSchemaEvent('component.create', { component: newComponent });
 
   return newComponent;
 };
@@ -60,7 +65,7 @@ type ComponentToCreate = {
 export const editComponent = async (
   uid: Internal.UID.Component,
   { component, components = [] }: ComponentToCreate
-) => {
+): Promise<SchemaHandler> => {
   const builder = createBuilder();
 
   const uidMap = builder.createNewComponentUIDMap(components);
@@ -81,7 +86,7 @@ export const editComponent = async (
 
   await builder.writeFiles();
 
-  strapi.eventHub.emit('component.update', { component: updatedComponent });
+  await emitSchemaEvent('component.update', { component: updatedComponent });
 
   return updatedComponent;
 };
@@ -93,7 +98,7 @@ export const deleteComponent = async (uid: Internal.UID.Component) => {
 
   await builder.writeFiles();
 
-  strapi.eventHub.emit('component.delete', { component: deletedComponent });
+  await emitSchemaEvent('component.delete', { component: deletedComponent });
 
   return deletedComponent;
 };

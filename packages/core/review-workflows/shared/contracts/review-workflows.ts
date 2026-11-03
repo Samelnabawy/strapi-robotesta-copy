@@ -28,8 +28,10 @@ namespace UpdateAssignee {
   }
 }
 
-interface StagePermission
-  extends Omit<Permission, 'createdAt' | 'updatedAt' | 'properties' | 'conditions'> {
+interface StagePermission extends Omit<
+  Permission,
+  'createdAt' | 'updatedAt' | 'properties' | 'conditions'
+> {
   role: number;
 }
 
@@ -56,7 +58,7 @@ namespace GetStages {
 
   export interface Response {
     data: Stage[];
-    meta?: { workflowCount: number };
+    meta?: { workflowCount: number; stageCount?: number; canTransition?: boolean };
     error?: errors.ApplicationError;
   }
 }

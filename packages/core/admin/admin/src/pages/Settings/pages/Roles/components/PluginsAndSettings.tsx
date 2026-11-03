@@ -30,8 +30,11 @@ import { removeConditionKeyFromData } from '../utils/removeConditionKeyFromData'
 
 import { ConditionsButton } from './ConditionsButton';
 import { ConditionsModal } from './ConditionsModal';
+import { UnheldPermissionTooltip } from './UnheldPermissionTooltip';
 
 import type { GenericLayout } from '../utils/layouts';
+
+const EMPTY_ACTIONS: NonNullable<SubCategoryProps['actions']> = [];
 
 /* -------------------------------------------------------------------------------------------------
  * PluginsAndSettingsPermissions
@@ -72,8 +75,7 @@ const PluginsAndSettingsPermissions = ({
  * -----------------------------------------------------------------------------------------------*/
 
 interface RowProps
-  extends Pick<Layout[number], 'childrenForm'>,
-    Pick<Accordion.HeaderProps, 'variant'> {
+  extends Pick<Layout[number], 'childrenForm'>, Pick<Accordion.HeaderProps, 'variant'> {
   kind: Exclude<keyof PermissionsDataManagerContextValue['modifiedData'], `${string}Types`>;
   name: string;
   isFormDisabled?: boolean;
@@ -138,7 +140,7 @@ interface SubCategoryProps {
 }
 
 const SubCategory = ({
-  actions = [],
+  actions = EMPTY_ACTIONS,
   categoryName,
   isFormDisabled,
   subCategoryName,
@@ -149,7 +151,7 @@ const SubCategory = ({
     onChangeParentCheckbox,
     onChangeSimpleCheckbox,
     checkUserHasPermission,
-    userPermissions,
+    inheritConditions,
   } = usePermissionsDataManager();
   const [isConditionModalOpen, setIsConditionModalOpen] = React.useState(false);
   const { formatMessage } = useIntl();
@@ -240,22 +242,27 @@ const SubCategory = ({
                     $disabled={isFormDisabled || !userHasPermission}
                     $hasConditions={hasConditions}
                   >
-                    <Checkbox
-                      name={checkboxName}
-                      disabled={isFormDisabled || !userHasPermission}
-                      // Keep same signature as packages/core/admin/admin/src/components/Roles/Permissions/index.js l.91
-                      onCheckedChange={(value) => {
-                        onChangeSimpleCheckbox({
-                          target: {
-                            name: checkboxName,
-                            value: !!value,
-                          },
-                        });
-                      }}
-                      checked={value}
+                    <UnheldPermissionTooltip
+                      isFormDisabled={isFormDisabled}
+                      userHasPermission={userHasPermission}
                     >
-                      {displayName}
-                    </Checkbox>
+                      <Checkbox
+                        name={checkboxName}
+                        disabled={isFormDisabled || !userHasPermission}
+                        // Keep same signature as packages/core/admin/admin/src/components/Roles/Permissions/index.js l.91
+                        onCheckedChange={(value) => {
+                          onChangeSimpleCheckbox({
+                            target: {
+                              name: checkboxName,
+                              value: !!value,
+                            },
+                          });
+                        }}
+                        checked={value}
+                      >
+                        {displayName}
+                      </Checkbox>
+                    </UnheldPermissionTooltip>
                   </CheckboxWrapper>
                 </Grid.Item>
               );
@@ -274,7 +281,7 @@ const SubCategory = ({
               headerBreadCrumbs={[categoryName, subCategoryName]}
               actions={formattedActions}
               isFormDisabled={isFormDisabled}
-              isReadOnly={userPermissions !== undefined}
+              isReadOnly={inheritConditions}
               onClose={() => {
                 setIsConditionModalOpen(false);
               }}

@@ -1,5 +1,5 @@
 /* eslint-disable no-continue */
-import { keyBy, omit } from 'lodash/fp';
+import { keyBy, omit } from 'lodash';
 
 import type { Data, UID, Schema } from '@strapi/types';
 
@@ -17,14 +17,16 @@ interface RelationUpdate {
 
 interface RelationFilterOptions {
   /**
-   * Function to determine if a relation should be propagated to new document versions
+   * Function returning which relations should be propagated to new document versions
    * This replaces the hardcoded component-specific logic
+   *
+   * It receives all the relations of a join table at once, so it can batch its lookups
    */
-  shouldPropagateRelation?: (
-    relation: Record<string, any>,
+  filterRelationsToPropagate?: (
+    relations: Record<string, any>[],
     model: Schema.Component | Schema.ContentType,
     trx: any
-  ) => Promise<boolean>;
+  ) => Promise<Record<string, any>[]>;
 }
 
 /**
@@ -50,15 +52,18 @@ const load = async (
       for (const attribute of Object.values(dbModel.attributes) as any) {
         /**
          * Only consider unidirectional relations.
-         * Self-referential relations (model.uid === uid) are handled by selfReferentialRelations;
-         * processing them here would re-insert stale source FK values pointing to deleted entries.
+         * Bidirectional relations (inversedBy/mappedBy) are handled by bidirectionalRelations.
+         * Self-referential relations (model.uid === uid) are included here, but rows where
+         * the source entry is also being republished in this same operation are excluded —
+         * those are handled by selfReferentialRelations, which remaps both sides simultaneously.
+         * Without this guard, we would insert rows pointing to a source entry that is about
+         * to be deleted, creating stale foreign-key values.
          */
         if (
           attribute.type !== 'relation' ||
           attribute.target !== uid ||
           attribute.inversedBy ||
-          attribute.mappedBy ||
-          model.uid === uid
+          attribute.mappedBy
         ) {
           continue;
         }
@@ -78,12 +83,23 @@ const load = async (
         // NOTE: when the model has draft and publish, we can assume relation are only draft to draft & published to published
         const ids = oldVersions.map((entry) => entry.id);
 
-        const oldVersionsRelations = await strapi.db
+        let oldVersionsQuery = strapi.db
           .getConnection()
           .select('*')
           .from(joinTable.name)
-          .whereIn(targetColumnName, ids)
-          .transacting(trx);
+          .whereIn(targetColumnName, ids);
+
+        /**
+         * For self-referential relations, exclude join rows where the source entry is also
+         * being republished. When both sides are in the same publish batch, selfReferentialRelations
+         * already handles remapping them. Including them here too would insert a row whose
+         * source FK points at an entry that is about to be deleted.
+         */
+        if (model.uid === uid && ids.length > 0) {
+          oldVersionsQuery = oldVersionsQuery.whereNotIn(sourceColumnName, ids);
+        }
+
+        const oldVersionsRelations = await oldVersionsQuery.transacting(trx);
 
         if (oldVersionsRelations.length > 0) {
           updates.push({ joinTable, relations: oldVersionsRelations });
@@ -111,16 +127,9 @@ const load = async (
             .whereIn(targetColumnName, ids)
             .transacting(trx);
 
-          let versionRelations = newVersionsRelations;
-          if (options.shouldPropagateRelation) {
-            const relationsToPropagate = [];
-            for (const relation of newVersionsRelations) {
-              if (await options.shouldPropagateRelation(relation, model, trx)) {
-                relationsToPropagate.push(relation);
-              }
-            }
-            versionRelations = relationsToPropagate;
-          }
+          const versionRelations = options.filterRelationsToPropagate
+            ? await options.filterRelationsToPropagate(newVersionsRelations, model, trx)
+            : newVersionsRelations;
 
           if (versionRelations.length > 0) {
             // when publishing a draft that doesn't have a published version yet,
@@ -134,7 +143,7 @@ const load = async (
 
                 return !matchingOldVersion;
               })
-              .map(omit(strapi.db.metadata.identifiers.ID_COLUMN));
+              .map((value) => omit(value, strapi.db.metadata.identifiers.ID_COLUMN));
 
             updates.push({ joinTable, relations: discardToAdd });
           }
@@ -167,7 +176,7 @@ const sync = async (
    *
    * Will be used to update the relation target ids
    */
-  const newEntryByLocale = keyBy('locale', newEntries);
+  const newEntryByLocale = keyBy(newEntries, 'locale');
   const oldEntriesMap = oldEntries.reduce(
     (acc, entry) => {
       const newEntry = newEntryByLocale[entry.locale];

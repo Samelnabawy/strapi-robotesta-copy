@@ -57,13 +57,13 @@ describe('Content type validator', () => {
         expect(err).toMatchObject({
           name: 'ValidationError',
           message:
-            'Attribute keys cannot be one of id, document_id, created_at, updated_at, published_at, created_by_id, updated_by_id, created_by, updated_by, entry_id, status, localizations, meta, locale, __component, __contentType, strapi*, _strapi*, __strapi*',
+            'Attribute keys cannot be one of id, document_id, created_at, updated_at, published_at, created_by_id, updated_by_id, created_by, updated_by, entry_id, localizations, meta, locale, __component, __contentType, strapi*, _strapi*, __strapi*, status',
           details: {
             errors: [
               {
                 path: ['contentType', 'attributes', 'entryId'],
                 message:
-                  'Attribute keys cannot be one of id, document_id, created_at, updated_at, published_at, created_by_id, updated_by_id, created_by, updated_by, entry_id, status, localizations, meta, locale, __component, __contentType, strapi*, _strapi*, __strapi*',
+                  'Attribute keys cannot be one of id, document_id, created_at, updated_at, published_at, created_by_id, updated_by_id, created_by, updated_by, entry_id, localizations, meta, locale, __component, __contentType, strapi*, _strapi*, __strapi*, status',
                 name: 'ValidationError',
               },
             ],
@@ -93,13 +93,13 @@ describe('Content type validator', () => {
         expect(err).toMatchObject({
           name: 'ValidationError',
           message:
-            'Attribute keys cannot be one of id, document_id, created_at, updated_at, published_at, created_by_id, updated_by_id, created_by, updated_by, entry_id, status, localizations, meta, locale, __component, __contentType, strapi*, _strapi*, __strapi*',
+            'Attribute keys cannot be one of id, document_id, created_at, updated_at, published_at, created_by_id, updated_by_id, created_by, updated_by, entry_id, localizations, meta, locale, __component, __contentType, strapi*, _strapi*, __strapi*, status',
           details: {
             errors: [
               {
                 path: ['contentType', 'attributes', 'ENTRY_ID'],
                 message:
-                  'Attribute keys cannot be one of id, document_id, created_at, updated_at, published_at, created_by_id, updated_by_id, created_by, updated_by, entry_id, status, localizations, meta, locale, __component, __contentType, strapi*, _strapi*, __strapi*',
+                  'Attribute keys cannot be one of id, document_id, created_at, updated_at, published_at, created_by_id, updated_by_id, created_by, updated_by, entry_id, localizations, meta, locale, __component, __contentType, strapi*, _strapi*, __strapi*, status',
                 name: 'ValidationError',
               },
             ],
@@ -222,6 +222,49 @@ describe('Content type validator', () => {
         expect(data.components[0]?.attributes?.title.default).toBeUndefined();
         expect(data.components[1]?.attributes?.title.default).toBe('');
       });
+    });
+
+    test('Rejects a non-boolean options.draftAndPublish', async () => {
+      const data = {
+        contentType: {
+          displayName: 'test',
+          singularName: 'test',
+          pluralName: 'tests',
+          options: { draftAndPublish: 'false' },
+          attributes: {
+            title: {
+              type: 'string',
+            },
+          },
+        },
+      } as unknown as CreateContentTypeInput;
+
+      await expect(validateUpdateContentTypeInput(data)).rejects.toMatchObject({
+        name: 'ValidationError',
+        details: {
+          errors: [
+            expect.objectContaining({ path: ['contentType', 'options', 'draftAndPublish'] }),
+          ],
+        },
+      });
+    });
+
+    test('Accepts a boolean options.draftAndPublish', async () => {
+      const data = {
+        contentType: {
+          displayName: 'test',
+          singularName: 'test',
+          pluralName: 'tests',
+          options: { draftAndPublish: false },
+          attributes: {
+            title: {
+              type: 'string',
+            },
+          },
+        },
+      } as unknown as CreateContentTypeInput;
+
+      await expect(validateUpdateContentTypeInput(data)).resolves.toBeDefined();
     });
 
     test('Deleted UID target fields are removed from input data', async () => {

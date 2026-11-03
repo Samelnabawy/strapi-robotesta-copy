@@ -1,11 +1,17 @@
-import { merge, map, difference, uniq } from 'lodash/fp';
+import { map, merge, difference } from 'lodash';
+
 import type { Core } from '@strapi/types';
 import { async } from '@strapi/utils';
 import { getService } from './utils';
-import { getTokenOptions, expiresInToSeconds } from './services/token';
+import {
+  getTokenOptions,
+  getLegacyExpiresInSeconds,
+  hasUserConfiguredAuthOptionsExpiresIn,
+} from './services/token';
 import adminActions from './config/admin-actions';
 import adminConditions from './config/admin-conditions';
 import constants from './services/constants';
+import { persistTablesWithPrefix } from '../../ee/server/src/services/persist-tables';
 import {
   DEFAULT_MAX_REFRESH_TOKEN_LIFESPAN,
   DEFAULT_IDLE_REFRESH_TOKEN_LIFESPAN,
@@ -72,7 +78,7 @@ const registerModelHooks = () => {
 const syncAuthSettings = async () => {
   const adminStore = await strapi.store({ type: 'core', name: 'admin' });
   const adminAuthSettings = await adminStore.get({ key: 'auth' });
-  const newAuthSettings = merge(defaultAdminAuthSettings, adminAuthSettings);
+  const newAuthSettings = merge({}, defaultAdminAuthSettings, adminAuthSettings);
 
   const roleExists = await getService('role').exists({
     id: newAuthSettings.providers.defaultRole,
@@ -90,10 +96,10 @@ const syncAPITokensPermissions = async () => {
   const validPermissions = strapi.contentAPI.permissions.providers.action.keys();
   const permissionsInDB = await async.pipe(
     strapi.db.query('admin::api-token-permission').findMany,
-    map('action')
+    (permissions) => map(permissions, 'action')
   )();
 
-  const unknownPermissions = uniq(difference(permissionsInDB, validPermissions));
+  const unknownPermissions = [...new Set(difference(permissionsInDB, validPermissions))];
 
   if (unknownPermissions.length > 0) {
     await strapi.db
@@ -130,13 +136,15 @@ const createDefaultAPITokensIfNeeded = async () => {
 export default async ({ strapi }: { strapi: Core.Strapi }) => {
   // Get the merged token options (includes defaults merged with user config)
   const { options } = getTokenOptions();
-  const legacyMaxRefreshFallback =
-    expiresInToSeconds(options?.expiresIn) ?? DEFAULT_MAX_REFRESH_TOKEN_LIFESPAN;
-  const legacyMaxSessionFallback =
-    expiresInToSeconds(options?.expiresIn) ?? DEFAULT_MAX_SESSION_LIFESPAN;
+  const legacyExpiresIn = getLegacyExpiresInSeconds();
+  const legacyMaxRefreshFallback = legacyExpiresIn ?? DEFAULT_MAX_REFRESH_TOKEN_LIFESPAN;
+  const legacyMaxSessionFallback = legacyExpiresIn ?? DEFAULT_MAX_SESSION_LIFESPAN;
 
-  // Warn if using deprecated legacy expiresIn for new session settings
-  const hasLegacyExpires = options?.expiresIn != null;
+  // Warn only when the user set legacy admin.auth.options.expiresIn. Merged JWT options always
+  // include the default expiresIn ('30d'), so reading merged options alone is a false positive.
+  const hasLegacyExpires = hasUserConfiguredAuthOptionsExpiresIn(
+    strapi.config.get('admin.auth.options')
+  );
   const hasNewMaxRefresh = strapi.config.get('admin.auth.sessions.maxRefreshTokenLifespan') != null;
   const hasNewMaxSession = strapi.config.get('admin.auth.sessions.maxSessionLifespan') != null;
 
@@ -178,6 +186,9 @@ export default async ({ strapi }: { strapi: Core.Strapi }) => {
     );
   }
 
+  // The audit-log content type is registered in every edition: persist its table with it
+  await persistTablesWithPrefix('strapi_audit_logs');
+
   await registerAdminConditions();
   await registerPermissionActions();
   registerModelHooks();
@@ -190,15 +201,22 @@ export default async ({ strapi }: { strapi: Core.Strapi }) => {
   const tokenService = getService('token');
 
   await roleService.createRolesIfNoneExist();
-  await roleService.resetSuperAdminPermissions();
   await roleService.displayWarningIfNoSuperAdmin();
 
-  await permissionService.cleanPermissionsInDatabase();
+  // Actions can still be registered in the app bootstrap, which runs after the admin one
+  strapi.hook('strapi::app.afterBootstrap').register(async () => {
+    // An action registered after the cleanup would lose its permissions, so registering throws
+    permissionService.actionProvider.lock();
+
+    await roleService.resetSuperAdminPermissions();
+    await permissionService.cleanPermissionsInDatabase();
+  });
 
   await userService.displayWarningIfUsersDontHaveRole();
 
   await syncAuthSettings();
   await syncAPITokensPermissions();
+  await getService('api-token-admin').syncPermissionsForAllUsers();
 
   await getService('metrics').sendUpdateProjectInformation(strapi);
   getService('metrics').startCron(strapi);

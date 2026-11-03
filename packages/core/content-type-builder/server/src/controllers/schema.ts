@@ -1,5 +1,5 @@
 import type { Context } from 'koa';
-import { isEmpty } from 'lodash/fp';
+import { isEmpty } from 'lodash';
 
 import { getService } from '../utils';
 import { validateUpdateSchema } from './validation/schema';
@@ -24,7 +24,11 @@ export default () => {
       try {
         const { data } = await validateUpdateSchema(ctx.request.body);
 
-        if (isEmpty(data.components) && isEmpty(data.contentTypes)) {
+        if (
+          isEmpty(data.components) &&
+          isEmpty(data.contentTypes) &&
+          isEmpty(data.contentStructure)
+        ) {
           ctx.body = {};
           return;
         }
@@ -42,6 +46,11 @@ export default () => {
 
         ctx.body = {};
       } catch (error) {
+        // The server will not restart, so hand file changes back to the watcher
+        if (internals.isUpdating === true) {
+          strapi.reload.resumeWatching();
+        }
+
         internals.isUpdating = false;
         const errorMessage = error instanceof Error ? error.message : String(error);
         return ctx.send({ error: errorMessage }, 400);

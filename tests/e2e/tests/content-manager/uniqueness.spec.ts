@@ -1,5 +1,5 @@
 import { test, expect, Page } from '@playwright/test';
-import { login } from '../../../utils/login';
+import { loginWithApi } from '../../../utils/login';
 import { resetDatabaseAndImportDataFromPath } from '../../../utils/dts-import';
 import { findAndClose, clickAndWait } from '../../../utils/shared';
 
@@ -17,8 +17,8 @@ test.describe('Uniqueness', () => {
     // Reset the DB and also specify that we are wiping all entries of the unique content type each time
     await resetDatabaseAndImportDataFromPath('with-admin');
 
+    await loginWithApi({ page });
     await page.goto('/admin');
-    await login({ page });
 
     await clickAndWait(page, page.getByRole('link', { name: 'Content Manager' }));
     await clickAndWait(page, page.getByRole('link', { name: 'Unique' }));
@@ -100,8 +100,8 @@ test.describe('Uniqueness', () => {
   const EDIT_URL = /\/admin\/content-manager\/collection-types\/api::unique.unique\/[^/]+(\?.*)?/;
 
   const clickSave = async (page: Page) => {
-    await page.getByRole('button', { name: 'Save' }).isEnabled();
     await clickAndWait(page, page.getByRole('tab', { name: 'Draft' }));
+    await expect(page.getByRole('button', { name: 'Save' })).toBeEnabled();
     await clickAndWait(page, page.getByRole('button', { name: 'Save' }));
     await expect(page.getByText('Saved document')).toBeVisible();
   };

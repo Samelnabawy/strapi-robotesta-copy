@@ -1,5 +1,6 @@
 import type { Context } from 'koa';
-import { castArray } from 'lodash/fp';
+import { castArray } from 'lodash';
+
 import { errors } from '@strapi/utils';
 import constants from '../services/constants';
 import { getService } from '../utils';
@@ -14,7 +15,7 @@ const isReadScope = (scope: string) => scope.endsWith('find') || scope.endsWith(
  * Authenticate a content-api token. Rejects tokens with kind !== 'content-api'.
  */
 export const authenticate = async (ctx: Context) => {
-  const apiTokenService = getService('api-token-admin');
+  const apiTokenService = getService('api-token-content-api');
   const token = extractToken(ctx);
 
   if (token === null) {

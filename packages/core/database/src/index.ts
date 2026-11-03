@@ -6,21 +6,53 @@ import { Dialect, getDialect } from './dialects';
 import { createSchemaProvider, SchemaProvider } from './schema';
 import { createMetadata, Metadata } from './metadata';
 import { createEntityManager, EntityManager } from './entity-manager';
-import { createMigrationsProvider, MigrationProvider, type Migration } from './migrations';
+import { createMigrationsProvider, MigrationProvider } from './migrations';
 import { createLifecyclesProvider, LifecycleProvider } from './lifecycles';
 import { createConnection } from './connection';
 import * as errors from './errors';
 import { Callback, transactionCtx, TransactionObject } from './transaction-context';
 import { validateDatabase } from './validations';
-import type { Model, JoinTable } from './types';
-import type { Identifiers } from './utils/identifiers';
+import { appendCallerStack } from './utils/async-stack';
+import type { Model } from './types';
 import { createRepairManager, type RepairManager } from './repairs';
+import { installPoolDiagnostics, type PoolDiagnostics } from './pool-diagnostics';
+import { withStrapiKnexLog } from './utils/knex-log';
 
 export { isKnexQuery } from './utils/knex';
+export { isDatabaseClientKind } from './connection';
+export { attributeNaming } from './metadata';
+export { createField } from './fields';
+export type { AttributeNaming, Meta } from './metadata';
+export type {
+  AttributeRenamesOperation,
+  Migration,
+  BuiltMigrationFile,
+  MigrationFileBuilder,
+  MigrationFileFormat,
+  MigrationFileOperation,
+} from './migrations';
+export type { Event } from './lifecycles';
+export type { Attribute, Model, JoinTable } from './types';
+export type { AttributeRenameHandler, AttributeRenames } from './schema';
+export type { Identifiers } from './utils/identifiers';
+export { POOL_TIMEOUT_CODE } from './pool-diagnostics';
+export type {
+  EventLoopDelay,
+  PoolDiagnostics,
+  PoolState,
+  PoolTimeoutDetails,
+} from './pool-diagnostics';
 
 interface Settings {
   forceMigration?: boolean;
   runMigrations?: boolean;
+  /**
+   * Describe the pool on knex connection pool timeouts (details on the error, a docs link, one
+   * warning block per 30 s). Defaults to true; false leaves knex's error untouched. Must be a
+   * boolean (for example `env.bool('DATABASE_POOL_TIMEOUT_DIAGNOSTICS', true)`): a string is not
+   * read as false.
+   */
+  poolTimeoutDiagnostics?: boolean;
   migrations: {
     dir: string;
   };
@@ -36,6 +68,8 @@ export interface DatabaseConfig {
   connection: Knex.Config;
   settings: Settings;
   logger?: Logger;
+  /** Lifecycle phase of the host application, e.g. "boot" or "runtime", for pool timeout reports. */
+  getPhase?: () => string | undefined;
 }
 
 const afterCreate =
@@ -71,13 +105,18 @@ class Database {
 
   logger: Logger;
 
+  /** Set unless `settings.poolTimeoutDiagnostics` is false or the install failed. */
+  private poolDiagnostics?: PoolDiagnostics;
+
+  private phase?: string;
+
   constructor(config: DatabaseConfig) {
     this.config = {
       ...config,
       settings: {
         forceMigration: true,
         runMigrations: true,
-        ...(config.settings ?? {}),
+        ...config.settings,
       },
     };
 
@@ -110,9 +149,22 @@ class Database {
 
     this.metadata = createMetadata([]);
 
-    this.connection = createConnection(knexConfig, {
+    this.connection = createConnection(withStrapiKnexLog(knexConfig, this.logger), {
       pool: { afterCreate: afterCreate(this) },
     });
+
+    if (this.config.settings.poolTimeoutDiagnostics !== false) {
+      try {
+        this.poolDiagnostics = installPoolDiagnostics(this.connection, {
+          logger: { warn: (message) => this.logger.warn(message) },
+          getPhase: () => this.phase ?? this.config.getPhase?.(),
+        });
+      } catch (error) {
+        // Diagnostics are optional: failing to install them must not stop the application booting
+        const reason = error instanceof Error ? error.message : String(error);
+        this.logger.debug(`[database] pool timeout diagnostics not installed: ${reason}`);
+      }
+    }
 
     this.schema = createSchemaProvider(this);
 
@@ -142,7 +194,9 @@ class Database {
       if (this.config.connection.client === 'sqlite') {
         await this.connection.raw('SELECT 1');
       } else {
-        await this.connection.client.acquireConnection();
+        // release it straight away, otherwise it holds a pool slot for the life of the process
+        const conn = await this.connection.client.acquireConnection();
+        await this.connection.client.releaseConnection(conn);
       }
     }
 
@@ -163,6 +217,34 @@ class Database {
     return !!transactionCtx.get();
   }
 
+  /**
+   * Labels pool timeout reports raised while `fn` runs, for example "schema sync". Nested calls
+   * restore the outer label. Calls that overlap without nesting can restore the wrong label; core
+   * only nests them (schema sync, then a migration).
+   *
+   * The label is process-wide, not per call: a call made at runtime relabels every concurrent
+   * timeout report until it returns. It is meant for boot-time work (schema sync, migrations).
+   *
+   * @internal
+   */
+  async runInPhase<T>(phase: string, fn: () => Promise<T>): Promise<T> {
+    const previous = this.phase;
+    this.phase = phase;
+
+    try {
+      return await fn();
+    } finally {
+      this.phase = previous;
+    }
+  }
+
+  /**
+   * Run work inside a DB transaction. On a fulfilled callback, the transaction
+   * is committed; on rejection, it is rolled back. The callback receives Knex
+   * `commit` and `rollback` helpers: if you call `rollback` and return without
+   * throwing, the implementation avoids attempting a second `commit` on an
+   * already-finalised transactor.
+   */
   transaction(): Promise<TransactionObject>;
   transaction<TCallback extends Callback>(c: TCallback): Promise<ReturnType<TCallback>>;
   async transaction<TCallback extends Callback>(
@@ -170,7 +252,7 @@ class Database {
   ): Promise<ReturnType<TCallback> | TransactionObject> {
     const notNestedTransaction = !transactionCtx.get();
     const trx = notNestedTransaction
-      ? await this.connection.transaction()
+      ? await this.startTransaction()
       : (transactionCtx.get() as Knex.Transaction);
 
     async function commit() {
@@ -189,7 +271,7 @@ class Database {
       return { commit, rollback, get: () => trx };
     }
 
-    return transactionCtx.run(trx, async () => {
+    return await transactionCtx.run(trx, async () => {
       try {
         const callbackParams = {
           trx,
@@ -206,6 +288,19 @@ class Database {
         throw error;
       }
     });
+  }
+
+  /**
+   * Starts a top-level knex transaction. knex resolves it through a promise chain that async stack
+   * traces cannot follow, so on failure the stack is extended with the frames of our callers.
+   */
+  private async startTransaction(): Promise<Knex.Transaction> {
+    try {
+      return await this.connection.transaction();
+    } catch (error) {
+      appendCallerStack(error);
+      throw error;
+    }
   }
 
   getSchemaName(): string | undefined {
@@ -258,10 +353,14 @@ class Database {
   }
 
   async destroy() {
-    await this.lifecycles.clear();
+    try {
+      await this.lifecycles.clear();
+    } finally {
+      this.poolDiagnostics?.dispose();
+    }
+
     await this.connection.destroy();
   }
 }
 
 export { Database, errors };
-export type { Model, JoinTable, Identifiers, Migration };
